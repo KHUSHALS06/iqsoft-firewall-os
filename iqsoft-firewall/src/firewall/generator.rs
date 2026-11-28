@@ -149,6 +149,7 @@ impl FirewallGenerator {
         let geoip = Self::load_geoip(pool).await?;
         let dns_enforce = Self::dns_enforce_interfaces(&dns_config, &dns_filter);
         let av_proxy = Self::av_proxy(&net_config, &av_settings);
+        let overlay_input_rules = crate::overlay::generator::generate_input_rules(pool).await?;
 
         let mut output = String::new();
 
@@ -185,6 +186,8 @@ impl FirewallGenerator {
         );
 
         output.push_str(&Self::wireguard_input_block(&wireguard_config));
+
+        output.push_str(&overlay_input_rules);
 
         Self::generate_chain(&mut output, &rules, "INPUT", &addr_sets);
 

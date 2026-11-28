@@ -45,6 +45,7 @@ use api::{
     monitor as monitor_api,
     network_config as network_config_api,
     one_to_one_nat as one_to_one_nat_api,
+    overlay as overlay_api,
     port_forward as port_forward_api,
     route as route_api,
     sdwan as sdwan_api,
@@ -61,6 +62,7 @@ use database::{
 };
 use firewall::{commit::FirewallCommit, safe_commit::SafeCommit};
 use netconfig::commit::InterfaceCommit;
+use overlay::commit::OverlayCommit;
 use routing::commit::RouteCommit;
 use sdwan::commit::SdwanCommit;
 use services::{auth_service::AuthService, login_throttle::LoginThrottle};
@@ -325,6 +327,42 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/api/sdwan/rollback",
             post(sdwan_api::rollback),
+        )
+        .route(
+            "/api/overlay/settings",
+            get(overlay_api::get_settings)
+                .put(overlay_api::set_settings),
+        )
+        .route(
+            "/api/overlay/tunnels",
+            get(overlay_api::list_tunnels)
+                .post(overlay_api::add_tunnel),
+        )
+        .route(
+            "/api/overlay/tunnels/{id}",
+            get(overlay_api::get_tunnel)
+                .put(overlay_api::update_tunnel)
+                .delete(overlay_api::delete_tunnel),
+        )
+        .route(
+            "/api/overlay/status",
+            get(overlay_api::status),
+        )
+        .route(
+            "/api/overlay/generate",
+            get(overlay_api::generate),
+        )
+        .route(
+            "/api/overlay/probe",
+            post(overlay_api::probe_now),
+        )
+        .route(
+            "/api/overlay/commit",
+            post(overlay_api::commit),
+        )
+        .route(
+            "/api/overlay/rollback",
+            post(overlay_api::rollback),
         )
         .route(
             "/api/rules",
@@ -684,6 +722,19 @@ async fn main() {
         }
     }
 
+    match OverlayCommit::restore_on_boot(&db, &commit_lock).await {
+        Ok(message) => println!("{}", message),
+        Err(e) => {
+            eprintln!(
+                "ERROR: could not restore the saved overlay configuration: {}",
+                e
+            );
+            eprintln!(
+                "ERROR: the SD-WAN tunnels may be down until an overlay commit succeeds"
+            );
+        }
+    }
+
     threatintel::scheduler::spawn(db.clone(), commit_lock.clone());
 
     // Runs after the firewall rules are restored, because the IPS queue rules live in a table
@@ -693,6 +744,8 @@ async fn main() {
 
     // Pings every WAN link and moves traffic away from links that stop answering.
     sdwan::monitor::spawn(db.clone(), commit_lock.clone());
+
+    overlay::monitor::spawn(db.clone());
 
     let state = AppState {
         db,

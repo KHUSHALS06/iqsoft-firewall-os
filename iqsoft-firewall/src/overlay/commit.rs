@@ -1355,12 +1355,11 @@ mod tests {
         commit_with(&fake, &pool, &lock()).await.unwrap();
 
         // a WAN port is missing after the reboot
-        let after_reboot = FakeBackend::new(&["eth0"]);
-        let after_reboot = FakeBackend {
-            dir: fake.dir.clone(),
-            owns_dir: false,
-            ..after_reboot
-        };
+
+        let mut after_reboot = FakeBackend::new(&["eth0"]);
+        after_reboot.dir = fake.dir.clone();
+        after_reboot.owns_dir = false;
+
 
         let err = restore_on_boot_with(&after_reboot, &lock()).await.unwrap_err();
 

@@ -142,6 +142,7 @@ const ZONES: &[Zone] = &[
     Zone { prefix: "/api/dns", features: &["network"], view_also: &[] },
     Zone { prefix: "/api/routes", features: &["network"], view_also: &[] },
     Zone { prefix: "/api/sdwan", features: &["sdwan"], view_also: &[] },
+    Zone { prefix: "/api/overlay", features: &["sdwan"], view_also: &[] },
     Zone { prefix: "/api/threatfeeds", features: &["threat"], view_also: &["dashboard"] },
     Zone { prefix: "/api/ids", features: &["ids"], view_also: &["dashboard"] },
     Zone { prefix: "/api/geoip", features: &["geoip"], view_also: &["dashboard"] },
@@ -175,6 +176,9 @@ const EDIT_PATHS: &[&str] = &[
     "/api/sdwan/commit",
     "/api/sdwan/rollback",
     "/api/sdwan/probe",
+    "/api/overlay/commit",
+    "/api/overlay/rollback",
+    "/api/overlay/probe",
     "/api/ids/apply",
     "/api/ids/rules/update",
     "/api/threatfeeds/apply",
@@ -308,6 +312,17 @@ mod tests {
         assert_eq!(any_of(Method::GET, "/api/system/backup"), vec!["system.edit"]);
         assert_eq!(any_of(Method::POST, "/api/threatfeeds/7/refresh"), vec!["threat.edit"]);
         assert_eq!(any_of(Method::POST, "/api/ids/apply"), vec!["ids.edit"]);
+    }
+
+    #[test]
+    fn the_overlay_follows_the_sdwan_permissions() {
+        assert_eq!(any_of(Method::GET, "/api/overlay/status"), vec!["sdwan.view"]);
+        assert_eq!(any_of(Method::POST, "/api/overlay/tunnels"), vec!["sdwan.create"]);
+        assert_eq!(any_of(Method::PUT, "/api/overlay/tunnels/3"), vec!["sdwan.edit"]);
+        assert_eq!(any_of(Method::DELETE, "/api/overlay/tunnels/3"), vec!["sdwan.delete"]);
+        assert_eq!(any_of(Method::POST, "/api/overlay/commit"), vec!["sdwan.edit"]);
+        assert_eq!(any_of(Method::POST, "/api/overlay/rollback"), vec!["sdwan.edit"]);
+        assert_eq!(any_of(Method::POST, "/api/overlay/probe"), vec!["sdwan.edit"]);
     }
 
     #[test]

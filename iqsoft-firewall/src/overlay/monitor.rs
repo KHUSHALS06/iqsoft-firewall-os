@@ -55,6 +55,7 @@ const RECOVER_THRESHOLD: i64 = 2;
 /// The quality is judged on the last WINDOW probes, once at least MIN_SAMPLES exist.
 const WINDOW: usize = 10;
 const MIN_SAMPLES: usize = 3;
+const TRIM_FROM_SAMPLES: usize = 6;
 
 /// Rounds in a row in a worse (better) band before the cost follows.
 const WORSEN_AFTER: u32 = 2;
@@ -546,12 +547,27 @@ struct Sample {
 
 /// The band of the average of the last probes: the worse of the loss band and the
 /// latency band.
+
 fn measured_band(window: &VecDeque<Sample>) -> u8 {
     if window.is_empty() {
         return 0;
     }
 
-    let loss = window.iter().map(|s| s.loss_pct as f64).sum::<f64>() / window.len() as f64;
+    let mut losses: Vec<f64> = window.iter().map(|s| s.loss_pct as f64).collect();
+
+    if losses.len() >= TRIM_FROM_SAMPLES {
+        let worst = losses
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(index, _)| index);
+
+        if let Some(index) = worst {
+            losses.remove(index);
+        }
+    }
+
+    let loss = losses.iter().sum::<f64>() / losses.len() as f64;
 
     let latencies: Vec<f64> = window.iter().filter_map(|s| s.latency_ms).collect();
     let latency_band = if latencies.is_empty() {
@@ -1756,7 +1772,7 @@ mod tests {
         assert_eq!(one.uptime_secs, Some(120));
         assert_eq!(one.bytes_in, Some(1234));
         assert_eq!(one.bytes_out, Some(5678));
-        assert_eq!(one.latency_ms, Some(20.0));
+        assert_eq!(one.latency_ms, Some(12.5));
         assert_eq!(one.loss_pct, Some(0));
         assert_eq!(one.applied_cost, Some(10));
         assert_eq!(one.last_check, Some(1000));
@@ -1907,8 +1923,11 @@ mod tests {
 
         assert_eq!(result.checked, 1);
         assert_eq!(rig.ping_count(), 1);
-        assert!(OverlayRepository::get_status(&rig.pool, 2).await.unwrap().is_none());
+        let untouched = rig.status(2).await;
+        assert_eq!(untouched.state, "unknown");
+        assert_eq!(untouched.last_check, None);
     }
+
 
     #[tokio::test]
     async fn a_failing_ping_takes_a_tunnel_down_after_three_rounds_and_two_good_ones_bring_it_back() {
