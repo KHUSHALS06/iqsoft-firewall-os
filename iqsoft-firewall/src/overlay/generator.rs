@@ -1,6 +1,6 @@
 use crate::models::overlay::{
     tunnel_connection_name, tunnel_if_id, tunnel_interface, OverlaySettings, OverlayTunnel,
-    ESP_PROPOSAL, IKE_PROPOSAL, INTERFACE_PREFIX, MAX_TUNNELS,
+    ESP_PROPOSAL, IKE_PROPOSAL, INTERFACE_PREFIX, MAX_ADVERTISED_NETWORKS, MAX_TUNNELS,
 };
 use crate::models::sdwan::SdwanLink;
 use crate::repository::overlay_repository::OverlayRepository;
@@ -558,6 +558,94 @@ impl OverlayGenerator {
         out
     }
 
+    /// Networks this site advertises into the overlay, cleaned the same way the OSPF
+    /// config cleans them (valid IPv4 CIDRs, host bits cut off, no duplicates).
+    fn advertised(input: &OverlayInput) -> Vec<String> {
+        let mut networks: Vec<String> = Vec::new();
+
+        for raw in input.settings.advertised_networks.iter().take(MAX_ADVERTISED_NETWORKS) {
+            if let Ok(net) = Ipv4Net::from_str(raw.trim()) {
+                let network = net.trunc().to_string();
+
+                if !networks.contains(&network) {
+                    networks.push(network);
+                }
+            }
+        }
+
+        networks
+    }
+
+    fn tunnel_interface_set(prepared: &[Prepared<'_>]) -> String {
+        prepared
+            .iter()
+            .map(|p| format!("\"{}\"", tunnel_interface(p.id)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Forward-chain lines that must run BEFORE the user rules: TCP MSS clamping, so
+    /// connections through a tunnel (MTU below 1500) do not stall on large packets.
+    /// Empty when the overlay has no active tunnel.
+    pub fn render_firewall_forward_early(input: &OverlayInput) -> String {
+        let prepared = prepare(input);
+
+        if prepared.is_empty() {
+            return String::new();
+        }
+
+        let set = Self::tunnel_interface_set(&prepared);
+
+        let mut out = String::new();
+
+        out.push_str(&format!(
+            "        oifname {{ {} }} tcp flags syn tcp option maxseg size set rt mtu # overlay MSS clamp\n",
+            set
+        ));
+        out.push_str(&format!(
+            "        iifname {{ {} }} tcp flags syn tcp option maxseg size set rt mtu # overlay MSS clamp\n",
+            set
+        ));
+        out.push('\n');
+
+        out
+    }
+
+    /// Forward-chain lines that run AFTER the user rules, so a user "drop" rule always
+    /// wins. They let traffic cross the tunnels only to and from the networks this site
+    /// advertises, nothing wider: remote sites can reach our advertised networks, and
+    /// our advertised networks can reach the remote sites.
+    pub fn render_firewall_forward(input: &OverlayInput) -> String {
+        let prepared = prepare(input);
+
+        if prepared.is_empty() {
+            return String::new();
+        }
+
+        let networks = Self::advertised(input);
+
+        if networks.is_empty() {
+            return String::new();
+        }
+
+        let set = Self::tunnel_interface_set(&prepared);
+        let nets = networks.join(", ");
+
+        let mut out = String::new();
+
+        out.push_str(&format!(
+            "        iifname {{ {} }} ip daddr {{ {} }} accept # overlay to local networks\n",
+            set, nets
+        ));
+        out.push_str(&format!(
+            "        oifname {{ {} }} ip saddr {{ {} }} accept # local networks to overlay\n",
+            set, nets
+        ));
+        out.push('\n');
+
+        out
+    }
+
     pub fn render_ip_apply(input: &OverlayInput) -> String {
         let prepared = prepare(input);
         let mut out = String::new();
@@ -616,6 +704,18 @@ impl OverlayGenerator {
 pub async fn generate_input_rules(pool: &SqlitePool) -> Result<String, String> {
     let input = OverlayGenerator::load_input(pool).await?;
     Ok(OverlayGenerator::render_firewall_input(&input))
+}
+
+/// FORWARD lines that go before the user rules (MSS clamp).
+pub async fn generate_forward_early_rules(pool: &SqlitePool) -> Result<String, String> {
+    let input = OverlayGenerator::load_input(pool).await?;
+    Ok(OverlayGenerator::render_firewall_forward_early(&input))
+}
+
+/// FORWARD lines that go after the user rules (tunnel traffic for advertised networks).
+pub async fn generate_forward_rules(pool: &SqlitePool) -> Result<String, String> {
+    let input = OverlayGenerator::load_input(pool).await?;
+    Ok(OverlayGenerator::render_firewall_forward(&input))
 }
 
 #[cfg(test)]
@@ -687,6 +787,84 @@ mod tests {
         assert!(OverlayGenerator::link_interfaces(&off).is_empty());
         assert!(!OverlayGenerator::render_swanctl(&off).contains("iqsoft-t1"));
         assert!(!OverlayGenerator::render_frr(&off).contains("router ospf"));
+    }
+
+    #[test]
+    fn forward_rules_are_empty_when_nothing_is_active() {
+        let mut off = input();
+        off.settings.enabled = false;
+
+        assert_eq!(OverlayGenerator::render_firewall_forward_early(&off), "");
+        assert_eq!(OverlayGenerator::render_firewall_forward(&off), "");
+
+        let mut none = input();
+        none.tunnels.clear();
+
+        assert_eq!(OverlayGenerator::render_firewall_forward_early(&none), "");
+        assert_eq!(OverlayGenerator::render_firewall_forward(&none), "");
+    }
+
+    #[test]
+    fn forward_rules_clamp_mss_on_every_tunnel_interface() {
+        let text = OverlayGenerator::render_firewall_forward_early(&input());
+
+        assert!(text.contains(
+            "oifname { \"xfrm1\", \"xfrm2\" } tcp flags syn tcp option maxseg size set rt mtu"
+        ));
+        assert!(text.contains(
+            "iifname { \"xfrm1\", \"xfrm2\" } tcp flags syn tcp option maxseg size set rt mtu"
+        ));
+    }
+
+    #[test]
+    fn forward_rules_only_open_the_advertised_networks() {
+        let text = OverlayGenerator::render_firewall_forward(&input());
+
+        assert!(text.contains(
+            "iifname { \"xfrm1\", \"xfrm2\" } ip daddr { 192.168.10.0/24 } accept"
+        ));
+        assert!(text.contains(
+            "oifname { \"xfrm1\", \"xfrm2\" } ip saddr { 192.168.10.0/24 } accept"
+        ));
+        assert_eq!(text.matches("accept").count(), 2);
+    }
+
+    #[test]
+    fn forward_rules_need_an_advertised_network() {
+        let mut data = input();
+        data.settings.advertised_networks.clear();
+
+        assert_eq!(OverlayGenerator::render_firewall_forward(&data), "");
+        // The MSS clamp does not depend on the networks.
+        assert!(!OverlayGenerator::render_firewall_forward_early(&data).is_empty());
+    }
+
+    #[test]
+    fn forward_rules_clean_the_advertised_networks() {
+        let mut data = input();
+        data.settings.advertised_networks = vec![
+            "192.168.10.7/24".to_string(),
+            "192.168.10.0/24".to_string(),
+            "not-a-network".to_string(),
+            "10.1.0.0/16".to_string(),
+        ];
+
+        let text = OverlayGenerator::render_firewall_forward(&data);
+
+        assert!(text.contains("ip daddr { 192.168.10.0/24, 10.1.0.0/16 }"));
+        assert!(!text.contains("not-a-network"));
+        assert!(!text.contains("192.168.10.7"));
+    }
+
+    #[test]
+    fn forward_rules_skip_broken_tunnels() {
+        let mut data = input();
+        data.tunnels[1].psk = Some("has\"quote-in-the-secret".to_string());
+
+        let text = OverlayGenerator::render_firewall_forward(&data);
+
+        assert!(text.contains("{ \"xfrm1\" }"));
+        assert!(!text.contains("xfrm2"));
     }
 
     #[test]

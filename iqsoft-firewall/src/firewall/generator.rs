@@ -150,6 +150,8 @@ impl FirewallGenerator {
         let dns_enforce = Self::dns_enforce_interfaces(&dns_config, &dns_filter);
         let av_proxy = Self::av_proxy(&net_config, &av_settings);
         let overlay_input_rules = crate::overlay::generator::generate_input_rules(pool).await?;
+        let overlay_forward_early = crate::overlay::generator::generate_forward_early_rules(pool).await?;
+        let overlay_forward_rules = crate::overlay::generator::generate_forward_rules(pool).await?;
 
         let mut output = String::new();
 
@@ -206,6 +208,9 @@ impl FirewallGenerator {
 
         output.push_str("        ct state established,related accept\n\n");
 
+        // Tunnel MSS clamp: changes SYN packets only, never accepts or drops.
+        output.push_str(&overlay_forward_early);
+
         Self::generate_ddos_rules(&mut output, &DDOS_FORWARD);
 
         Self::generate_dns_enforce_forward(&mut output, &dns_enforce);
@@ -215,6 +220,9 @@ impl FirewallGenerator {
         Self::generate_port_forward_accepts(&mut output, &net_config, &port_forwards);
 
         Self::generate_chain(&mut output, &rules, "FORWARD", &addr_sets);
+
+        // After the user rules, so a user drop rule still wins over the overlay accepts.
+        output.push_str(&overlay_forward_rules);
 
         output.push_str("    }\n\n");
 
@@ -2564,5 +2572,72 @@ table ip nat {
 
         assert_eq!(a_fwd, b_fwd);
         assert_eq!(a_out, b_out);
+    }
+
+    async fn enable_overlay(pool: &SqlitePool) {
+        use crate::models::overlay::{OverlaySettings, OverlayTunnel};
+        use crate::repository::overlay_repository::OverlayRepository;
+
+        sqlx::query(
+            "INSERT INTO sdwan_links (name, interface_name, gateway) VALUES ('ISP1', 'eth0', '192.0.2.1')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let link_id: i64 = sqlx::query_scalar("SELECT id FROM sdwan_links LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+
+        let mut settings = OverlaySettings::default();
+        settings.enabled = true;
+        settings.site_name = "branch".to_string();
+        settings.advertised_networks = vec!["192.168.10.0/24".to_string()];
+        OverlayRepository::save_settings(pool, &settings).await.unwrap();
+
+        let tunnel: OverlayTunnel = serde_json::from_value(serde_json::json!({
+            "name": "hq",
+            "link_id": link_id,
+            "remote_address": "203.0.113.10",
+            "inner_local": "10.255.0.1/30",
+            "inner_remote": "10.255.0.2",
+            "psk": "a-long-enough-secret"
+        }))
+        .unwrap();
+
+        OverlayRepository::add_tunnel(pool, &tunnel).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn overlay_forward_rules_sit_around_the_user_rules() {
+        let pool = baseline_pool().await;
+        enable_overlay(&pool).await;
+
+        let text = generate_text(&pool).await;
+        let (_, forward, _) = chains(&text);
+
+        let established = forward.find("ct state established,related accept").unwrap();
+        let clamp = forward.find("overlay MSS clamp").unwrap();
+        let user_rule = forward.find("iqsoft-rule").unwrap();
+        let to_local = forward.find("overlay to local networks").unwrap();
+        let to_overlay = forward.find("local networks to overlay").unwrap();
+
+        assert!(established < clamp);
+        assert!(clamp < user_rule);
+        assert!(user_rule < to_local);
+        assert!(user_rule < to_overlay);
+
+        nft_check(&text);
+    }
+
+    #[tokio::test]
+    async fn overlay_forward_rules_are_absent_while_the_overlay_is_off() {
+        let pool = baseline_pool().await;
+        let text = generate_text(&pool).await;
+
+        assert!(!text.contains("overlay MSS clamp"));
+        assert!(!text.contains("overlay to local networks"));
+        assert!(!text.contains("local networks to overlay"));
     }
 }

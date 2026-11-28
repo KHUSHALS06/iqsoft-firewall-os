@@ -54,6 +54,7 @@
     <button class="tab" type="button" data-tab="overview" role="tab">Overview</button>
     <button class="tab" type="button" data-tab="links" role="tab">WAN links <span id="tabCountLinks" class="count">0</span></button>
     <button class="tab" type="button" data-tab="rules" role="tab">Traffic rules <span id="tabCountRules" class="count">0</span></button>
+    <button class="tab" type="button" data-tab="overlay" role="tab">Overlay <span id="tabCountTunnels" class="count">0</span></button>
     <button class="tab" type="button" data-tab="preview" role="tab">Preview</button>
   </div>
 
@@ -159,6 +160,98 @@
     </div>
   </section>
 
+  <!-- ============ OVERLAY ============ -->
+  <section class="tab-panel" data-panel="overlay" hidden>
+    <div class="card">
+      <div class="card-h"><h3><svg class="ic h-ic" aria-hidden="true"><use href="#i-shield"/></svg>Site-to-site overlay</h3></div>
+      <p class="card-sub">The overlay joins this site to other sites with encrypted tunnels that run over your WAN links. The sites exchange their networks automatically (OSPF), so traffic between them always takes the best working tunnel.</p>
+
+      <div class="switch-row">
+        <label class="switch"><input id="ovEnabled" type="checkbox"><span class="slider"></span></label>
+        <div class="switch-text">
+          <b>Turn on the overlay</b>
+          <span id="ovHelp">Needs at least one enabled tunnel.</span>
+        </div>
+      </div>
+
+      <div class="form-grid cols-3">
+        <label class="fld">
+          <span>Site name</span>
+          <input id="ovSite" class="in" type="text" maxlength="40" placeholder="branch-1" autocomplete="off" spellcheck="false">
+          <small>Identifies this site to the others. Letters, numbers, "-" and "_".</small>
+        </label>
+
+        <label class="fld">
+          <span>Router ID (optional)</span>
+          <input id="ovRouterId" class="in mono" type="text" placeholder="10.0.0.1" autocomplete="off" spellcheck="false">
+          <small>Must be different at every site. Written like an IPv4 address.</small>
+        </label>
+
+        <label class="fld">
+          <span>OSPF area</span>
+          <input id="ovArea" class="in mono" type="text" placeholder="0.0.0.0" autocomplete="off" spellcheck="false">
+          <small>Leave as 0.0.0.0 unless you know you need another.</small>
+        </label>
+
+        <label class="fld">
+          <span>Hello every (seconds)</span>
+          <input id="ovHello" class="in" type="number" min="1" max="60" step="1">
+          <small>1 to 60. How often this site says it is alive.</small>
+        </label>
+
+        <label class="fld">
+          <span>Neighbour is gone after (seconds)</span>
+          <input id="ovDead" class="in" type="number" min="2" max="240" step="1">
+          <small>2 to 240, and longer than the hello time.</small>
+        </label>
+
+        <div class="fld"></div>
+
+        <label class="fld span-all">
+          <span>Networks to share with the other sites</span>
+          <textarea id="ovNetworks" class="in mono" rows="3" placeholder="192.168.10.0/24&#10;192.168.20.0/24" spellcheck="false"></textarea>
+          <small>One per line, for example 192.168.10.0/24. These are your local networks. The firewall lets traffic cross the tunnels to and from these networks only; your own firewall rules are still checked first.</small>
+        </label>
+      </div>
+
+      <div class="card-foot">
+        <span class="muted">Changes to the settings, tunnels and the switch are only saved until you press <b>Commit</b>.</span>
+        <div class="btn-row">
+          <button id="btnOvSave" class="btn" type="button"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg>Save settings</button>
+          <button id="btnOvProbe" class="btn" type="button"><svg class="ic" aria-hidden="true"><use href="#i-pulse"/></svg>Test tunnels now</button>
+          <button id="btnOvRollback" class="btn" type="button"><svg class="ic" aria-hidden="true"><use href="#i-undo"/></svg>Roll back</button>
+          <button id="btnOvCommit" class="btn primary" type="button"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg>Commit</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="toolbar">
+        <span class="muted">One tunnel for each remote site (or for each of its internet connections). Every tunnel leaves through one of your WAN links.</span>
+        <span class="grow"></span>
+        <button id="btnAddTunnel" class="btn primary" type="button"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg>Add tunnel</button>
+      </div>
+
+      <div class="tbl-wrap">
+        <table class="dtable">
+          <thead>
+            <tr>
+              <th>Tunnel</th>
+              <th>Remote site</th>
+              <th>State</th>
+              <th class="num">Delay</th>
+              <th class="num">Loss</th>
+              <th>Up for</th>
+              <th>Traffic in / out</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="tunnelBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
   <!-- ============ PREVIEW ============ -->
   <section class="tab-panel" data-panel="preview" hidden>
     <div class="notice">
@@ -177,6 +270,22 @@
     <div class="card">
       <div class="card-h"><h3><svg class="ic h-ic" aria-hidden="true"><use href="#i-route"/></svg>Routing</h3></div>
       <pre id="pvRouting" class="code">Loading…</pre>
+    </div>
+
+    <div class="card">
+      <div class="card-h"><h3><svg class="ic h-ic" aria-hidden="true"><use href="#i-shield"/></svg>Overlay tunnels</h3></div>
+      <p class="card-sub">Secrets are hidden in this preview.</p>
+      <pre id="pvOvService" class="code">Loading…</pre>
+    </div>
+
+    <div class="card">
+      <div class="card-h"><h3><svg class="ic h-ic" aria-hidden="true"><use href="#i-route"/></svg>Overlay routing (OSPF)</h3></div>
+      <pre id="pvOvRouting" class="code">Loading…</pre>
+    </div>
+
+    <div class="card">
+      <div class="card-h"><h3><svg class="ic h-ic" aria-hidden="true"><use href="#i-route"/></svg>Overlay interfaces</h3></div>
+      <pre id="pvOvInterfaces" class="code">Loading…</pre>
     </div>
   </section>
 
@@ -350,6 +459,131 @@
             <div class="switch-text">
               <b>Rule is active</b>
               <span>A switched-off rule is kept in the list but ignored.</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </form>
+  </template>
+
+  <template id="tplTunnel">
+    <form id="tunnelForm" novalidate>
+      <div class="form-grid cols-2">
+        <label class="fld">
+          <span>Name</span>
+          <input id="tfName" class="in" type="text" maxlength="40" placeholder="HQ" autocomplete="off">
+          <small>Shown in the lists.</small>
+        </label>
+
+        <label class="fld">
+          <span>Leave through WAN link</span>
+          <span class="select-wrap">
+            <select id="tfLink" class="in"></select>
+          </span>
+          <small>The internet connection this tunnel is carried over.</small>
+        </label>
+
+        <label class="fld">
+          <span>Remote site address</span>
+          <input id="tfRemote" class="in mono" type="text" placeholder="203.0.113.10" autocomplete="off" spellcheck="false">
+          <small>The public IPv4 address of the other site's firewall.</small>
+        </label>
+
+        <label class="fld">
+          <span>Sign in with</span>
+          <span class="select-wrap">
+            <select id="tfAuth" class="in">
+              <option value="psk">Shared key</option>
+              <option value="cert">Certificate</option>
+            </select>
+          </span>
+        </label>
+
+        <label class="fld span-all" id="tfPskBox">
+          <span>Shared key</span>
+          <input id="tfPsk" class="in mono" type="password" maxlength="128" autocomplete="new-password" spellcheck="false">
+          <small id="tfPskHelp">16 to 128 characters. Use the same key on both sites.</small>
+        </label>
+
+        <label class="fld" id="tfCertBox1">
+          <span>Local certificate file</span>
+          <input id="tfCert" class="in mono" type="text" maxlength="100" placeholder="site.crt" autocomplete="off" spellcheck="false">
+        </label>
+
+        <label class="fld" id="tfCertBox2">
+          <span>Local private key file</span>
+          <input id="tfKey" class="in mono" type="text" maxlength="100" placeholder="site.key" autocomplete="off" spellcheck="false">
+        </label>
+
+        <label class="fld span-all" id="tfCertBox3">
+          <span>Remote CA certificate file</span>
+          <input id="tfCa" class="in mono" type="text" maxlength="100" placeholder="ca.crt" autocomplete="off" spellcheck="false">
+          <small>File names only, from the certificate folder on this firewall.</small>
+        </label>
+
+        <label class="fld">
+          <span>Tunnel address of this side</span>
+          <input id="tfInnerLocal" class="in mono" type="text" placeholder="10.255.0.1/30" autocomplete="off" spellcheck="false">
+          <small>A private address with its size, from /16 to /31. Unique for every tunnel.</small>
+        </label>
+
+        <label class="fld">
+          <span>Tunnel address of the other side</span>
+          <input id="tfInnerRemote" class="in mono" type="text" placeholder="10.255.0.2" autocomplete="off" spellcheck="false">
+          <small>In the same network as the address on the left.</small>
+        </label>
+
+        <label class="fld">
+          <span>Our name for this tunnel (optional)</span>
+          <input id="tfLocalId" class="in mono" type="text" maxlength="128" autocomplete="off" spellcheck="false">
+          <small>Empty uses the site name.</small>
+        </label>
+
+        <label class="fld">
+          <span>Their name for this tunnel (optional)</span>
+          <input id="tfRemoteId" class="in mono" type="text" maxlength="128" autocomplete="off" spellcheck="false">
+          <small>Empty uses the remote site address.</small>
+        </label>
+
+        <label class="fld">
+          <span>MTU (1280 to 1500)</span>
+          <input id="tfMtu" class="in" type="number" min="1280" max="1500" step="1">
+          <small>Largest packet in the tunnel. Lower it if big transfers stall.</small>
+        </label>
+
+        <label class="fld">
+          <span>Check the peer every (seconds)</span>
+          <input id="tfDpd" class="in" type="number" min="2" max="300" step="1">
+          <small>2 to 300. A silent peer is dropped after a few missed checks.</small>
+        </label>
+
+        <label class="fld">
+          <span>Route cost (1 to 60000)</span>
+          <input id="tfCost" class="in" type="number" min="1" max="60000" step="1">
+          <small>Lower is preferred. The cost rises by itself while the tunnel is poor.</small>
+        </label>
+
+        <label class="fld">
+          <span>Note (optional)</span>
+          <input id="tfComment" class="in" type="text" maxlength="200" autocomplete="off">
+        </label>
+
+        <div class="fld span-all">
+          <div class="switch-row">
+            <label class="switch"><input id="tfInitiate" type="checkbox"><span class="slider"></span></label>
+            <div class="switch-text">
+              <b>Start the connection from this side</b>
+              <span>Switch off on the site that only waits for the other side to connect.</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="fld span-all">
+          <div class="switch-row">
+            <label class="switch"><input id="tfEnabled" type="checkbox"><span class="slider"></span></label>
+            <div class="switch-text">
+              <b>Use this tunnel</b>
+              <span>A switched-off tunnel is kept in the list but is not set up.</span>
             </div>
           </div>
         </div>

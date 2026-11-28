@@ -191,6 +191,7 @@ html[data-theme="dark"] .switch .slider { background: rgba(140, 170, 220, 0.3); 
 .switch-row .switch-text { display: flex; flex-direction: column; gap: 2px; }
 .switch-row .switch-text b { font-size: 15px; }
 .switch-row .switch-text span { font-size: 13px; color: var(--muted); }
+.switch-row + .form-grid { margin-top: 16px; }
 
 /* Segmented choice (two or three buttons, one selected) */
 .seg { display: inline-flex; padding: 3px; background: var(--track); border-radius: 12px; }
