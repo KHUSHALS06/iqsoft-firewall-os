@@ -242,6 +242,7 @@ pub fn overlay_statuses(links: &mut [SdwanLink], statuses: &[SdwanLinkStatus]) {
         link.state = status.state.clone();
         link.latency_ms = status.latency_ms;
         link.loss_pct = status.loss_pct;
+        link.jitter_ms = status.jitter_ms;
         link.last_check = status.last_check;
         link.last_change = status.last_change;
         link.last_error = status.last_error.clone();
@@ -575,16 +576,17 @@ async fn restore_database(pool: &SqlitePool, snapshot: &SdwanSnapshot) -> Result
                 sqlx::query(
                     r#"
                     INSERT INTO sdwan_link_status (
-                        link_id, state, latency_ms, loss_pct, consecutive_fail,
+                        link_id, state, latency_ms, loss_pct, jitter_ms, consecutive_fail,
                         consecutive_ok, last_check, last_change, last_error
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     "#,
                 )
                 .bind(status.link_id)
                 .bind(&status.state)
                 .bind(status.latency_ms)
                 .bind(status.loss_pct)
+                .bind(status.jitter_ms)
                 .bind(status.consecutive_fail)
                 .bind(status.consecutive_ok)
                 .bind(status.last_check)
@@ -839,6 +841,7 @@ mod tests {
             state: "unknown".to_string(),
             latency_ms: None,
             loss_pct: None,
+            jitter_ms: None,
             last_check: None,
             last_change: None,
             last_error: None,
@@ -888,6 +891,7 @@ mod tests {
             state: state.to_string(),
             latency_ms: Some(12.5),
             loss_pct: Some(0),
+            jitter_ms: Some(1.5),
             consecutive_fail: 0,
             consecutive_ok: 3,
             last_check: Some(1000),

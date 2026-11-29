@@ -84,6 +84,7 @@ fn blank_status(link_id: i64) -> SdwanLinkStatus {
         state: "unknown".to_string(),
         latency_ms: None,
         loss_pct: None,
+        jitter_ms: None,
         consecutive_fail: 0,
         consecutive_ok: 0,
         last_check: None,
@@ -284,6 +285,7 @@ mod tests {
         ProbeOutcome {
             success: true,
             latency_ms: Some(12.5),
+            jitter_ms: None,
             loss_pct: 0,
             error: None,
         }
@@ -324,6 +326,7 @@ mod tests {
             state: "unknown".to_string(),
             latency_ms: None,
             loss_pct: None,
+            jitter_ms: None,
             last_check: None,
             last_change: None,
             last_error: None,

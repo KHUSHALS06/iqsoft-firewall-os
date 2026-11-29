@@ -7,7 +7,7 @@ const LINK_SELECT: &str = r#"
         l.probe_target, l.probe_interval_secs, l.probe_timeout_secs,
         l.fail_threshold, l.recover_threshold, l.comment,
         COALESCE(s.state, 'unknown') AS state,
-        s.latency_ms, s.loss_pct, s.last_check, s.last_change, s.last_error
+        s.latency_ms, s.loss_pct, s.jitter_ms, s.last_check, s.last_change, s.last_error
     FROM sdwan_links l
     LEFT JOIN sdwan_link_status s ON s.link_id = l.id
 "#;
@@ -38,6 +38,7 @@ impl SdwanRepository {
             state: row.get("state"),
             latency_ms: row.get("latency_ms"),
             loss_pct: row.get("loss_pct"),
+            jitter_ms: row.get("jitter_ms"),
             last_check: row.get("last_check"),
             last_change: row.get("last_change"),
             last_error: row.get("last_error"),
@@ -68,6 +69,7 @@ impl SdwanRepository {
             state: row.get("state"),
             latency_ms: row.get("latency_ms"),
             loss_pct: row.get("loss_pct"),
+            jitter_ms: row.get("jitter_ms"),
             consecutive_fail: row.get("consecutive_fail"),
             consecutive_ok: row.get("consecutive_ok"),
             last_check: row.get("last_check"),
@@ -244,7 +246,7 @@ impl SdwanRepository {
     ) -> Result<Option<SdwanLinkStatus>, sqlx::Error> {
         let row = sqlx::query(
             r#"
-            SELECT link_id, state, latency_ms, loss_pct, consecutive_fail,
+            SELECT link_id, state, latency_ms, loss_pct, jitter_ms, consecutive_fail,
                    consecutive_ok, last_check, last_change, last_error
             FROM sdwan_link_status
             WHERE link_id = ?
@@ -260,7 +262,7 @@ impl SdwanRepository {
     pub async fn list_statuses(pool: &SqlitePool) -> Result<Vec<SdwanLinkStatus>, sqlx::Error> {
         let rows = sqlx::query(
             r#"
-            SELECT link_id, state, latency_ms, loss_pct, consecutive_fail,
+            SELECT link_id, state, latency_ms, loss_pct, jitter_ms, consecutive_fail,
                    consecutive_ok, last_check, last_change, last_error
             FROM sdwan_link_status
             ORDER BY link_id ASC
@@ -280,14 +282,15 @@ impl SdwanRepository {
         sqlx::query(
             r#"
             INSERT INTO sdwan_link_status (
-                link_id, state, latency_ms, loss_pct, consecutive_fail,
+                link_id, state, latency_ms, loss_pct, jitter_ms, consecutive_fail,
                 consecutive_ok, last_check, last_change, last_error
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(link_id) DO UPDATE SET
                 state = excluded.state,
                 latency_ms = excluded.latency_ms,
                 loss_pct = excluded.loss_pct,
+                jitter_ms = excluded.jitter_ms,
                 consecutive_fail = excluded.consecutive_fail,
                 consecutive_ok = excluded.consecutive_ok,
                 last_check = excluded.last_check,
@@ -299,6 +302,7 @@ impl SdwanRepository {
         .bind(&status.state)
         .bind(status.latency_ms)
         .bind(status.loss_pct)
+        .bind(status.jitter_ms)
         .bind(status.consecutive_fail)
         .bind(status.consecutive_ok)
         .bind(status.last_check)
@@ -476,6 +480,7 @@ mod tests {
             state: "unknown".to_string(),
             latency_ms: None,
             loss_pct: None,
+            jitter_ms: None,
             last_check: None,
             last_change: None,
             last_error: None,
@@ -587,6 +592,7 @@ mod tests {
                 state: "up".to_string(),
                 latency_ms: Some(12.5),
                 loss_pct: Some(0),
+                jitter_ms: Some(1.5),
                 consecutive_fail: 0,
                 consecutive_ok: 4,
                 last_check: Some(1_700_000_000),
@@ -611,6 +617,7 @@ mod tests {
         assert_eq!(got.state, "up");
         assert_eq!(got.latency_ms, Some(12.5));
         assert_eq!(got.loss_pct, Some(0));
+        assert_eq!(got.jitter_ms, Some(1.5));
         assert_eq!(got.last_check, Some(1_700_000_000));
 
         assert_eq!(SdwanRepository::update_link(&pool, 999, &changed).await.unwrap(), 0);

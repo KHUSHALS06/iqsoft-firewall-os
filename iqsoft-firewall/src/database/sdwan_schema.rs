@@ -1,4 +1,34 @@
-use sqlx::SqlitePool;
+use sqlx::{Row, SqlitePool};
+
+/// How the jitter column is declared, for new tables and for ones that predate it.
+const JITTER_COLUMN: &str = "REAL CHECK (jitter_ms IS NULL OR jitter_ms >= 0)";
+
+/// Adds a column to an existing table when an older database does not have it yet.
+/// Only fixed names from this module are passed in, never user input.
+pub(crate) async fn add_column_if_missing(
+    pool: &SqlitePool,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), sqlx::Error> {
+    let columns: Vec<String> = sqlx::query(&format!("PRAGMA table_info({});", table))
+        .fetch_all(pool)
+        .await?
+        .iter()
+        .map(|r| r.get::<String, _>("name"))
+        .collect();
+
+    if !columns.iter().any(|c| c == column) {
+        sqlx::query(&format!(
+            "ALTER TABLE {} ADD COLUMN {} {};",
+            table, column, definition
+        ))
+        .execute(pool)
+        .await?;
+    }
+
+    Ok(())
+}
 
 pub async fn create_sdwan_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // One row only (id = 1): the master on/off switch for the whole SD-WAN feature.
@@ -61,6 +91,7 @@ pub async fn create_sdwan_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
                               CHECK (state IN ('unknown', 'up', 'down')),
             latency_ms        REAL,
             loss_pct          INTEGER CHECK (loss_pct IS NULL OR loss_pct BETWEEN 0 AND 100),
+            jitter_ms         REAL CHECK (jitter_ms IS NULL OR jitter_ms >= 0),
             consecutive_fail  INTEGER NOT NULL DEFAULT 0,
             consecutive_ok    INTEGER NOT NULL DEFAULT 0,
             last_check        INTEGER,
@@ -72,6 +103,9 @@ pub async fn create_sdwan_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+
+    // Databases made before jitter was measured do not have the column yet.
+    add_column_if_missing(pool, "sdwan_link_status", "jitter_ms", JITTER_COLUMN).await?;
 
     // Per-traffic link rules, checked top to bottom (lowest position first).
     // A NULL src_cidr / dst_cidr / port means "any".
@@ -279,6 +313,67 @@ mod tests {
         .unwrap();
 
         assert_eq!(row, (1, 10, 1, "1.1.1.1".to_string(), 5, 2, 3, 2));
+    }
+
+    #[tokio::test]
+    async fn the_link_status_keeps_a_jitter_that_is_never_negative() {
+        let pool = memory_pool().await;
+        add_link(&pool, "ISP1", "enp3s0").await;
+
+        sqlx::query("INSERT INTO sdwan_link_status (link_id, jitter_ms) VALUES (1, 2.5)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let jitter: Option<f64> =
+            sqlx::query_scalar("SELECT jitter_ms FROM sdwan_link_status WHERE link_id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(jitter, Some(2.5));
+
+        let negative = sqlx::query("UPDATE sdwan_link_status SET jitter_ms = -1 WHERE link_id = 1")
+            .execute(&pool)
+            .await;
+        assert!(negative.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_older_status_table_gets_the_jitter_column() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "CREATE TABLE sdwan_link_status (
+                link_id INTEGER PRIMARY KEY,
+                state TEXT NOT NULL DEFAULT 'unknown',
+                latency_ms REAL,
+                loss_pct INTEGER,
+                consecutive_fail INTEGER NOT NULL DEFAULT 0,
+                consecutive_ok INTEGER NOT NULL DEFAULT 0,
+                last_check INTEGER,
+                last_change INTEGER,
+                last_error TEXT
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        create_sdwan_tables(&pool).await.unwrap();
+        // running it again must be harmless
+        create_sdwan_tables(&pool).await.unwrap();
+
+        let has_column: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('sdwan_link_status') WHERE name = 'jitter_ms'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(has_column, 1);
     }
 
     #[tokio::test]

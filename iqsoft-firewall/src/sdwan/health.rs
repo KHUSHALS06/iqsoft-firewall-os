@@ -12,6 +12,7 @@ pub const PROBE_COUNT: u32 = 3;
 pub struct ProbeOutcome {
     pub success: bool,
     pub latency_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
     pub loss_pct: i64,
     pub error: Option<String>,
 }
@@ -21,6 +22,7 @@ impl ProbeOutcome {
         ProbeOutcome {
             success: false,
             latency_ms: None,
+            jitter_ms: None,
             loss_pct: 100,
             error: Some(error.into()),
         }
@@ -101,17 +103,21 @@ pub fn parse_ping_output(output: &str) -> ProbeOutcome {
 
     let loss_pct = (loss.unwrap_or(0.0).round() as i64).clamp(0, 100);
 
-    let latency_ms = output
+    let rtt: Vec<Option<f64>> = output
         .lines()
         .find(|l| l.contains("min/avg/max"))
         .and_then(|l| l.split('=').nth(1))
         .and_then(|v| v.trim().split(' ').next())
-        .and_then(|v| v.split('/').nth(1))
-        .and_then(|v| v.parse::<f64>().ok());
+        .map(|v| v.split('/').map(|n| n.parse::<f64>().ok()).collect::<Vec<Option<f64>>>())
+        .unwrap_or_default();
+
+    let latency_ms = rtt.get(1).copied().flatten();
+    let jitter_ms = rtt.get(3).copied().flatten().filter(|j| *j >= 0.0);
 
     ProbeOutcome {
         success: true,
         latency_ms,
+        jitter_ms,
         loss_pct,
         error: None,
     }
@@ -188,11 +194,13 @@ pub fn next_status(
         next.consecutive_ok = previous.consecutive_ok.saturating_add(1);
         next.consecutive_fail = 0;
         next.latency_ms = outcome.latency_ms;
+        next.jitter_ms = outcome.jitter_ms;
         next.last_error = None;
     } else {
         next.consecutive_fail = previous.consecutive_fail.saturating_add(1);
         next.consecutive_ok = 0;
         next.latency_ms = None;
+        next.jitter_ms = None;
         next.last_error = outcome.error.as_deref().map(limit_error);
     }
 
@@ -246,6 +254,7 @@ rtt min/avg/max/mdev = 10.100/11.200/12.300/0.900 ms\n";
             state: state.to_string(),
             latency_ms: None,
             loss_pct: None,
+            jitter_ms: None,
             consecutive_fail: 0,
             consecutive_ok: 0,
             last_check: None,
@@ -258,6 +267,7 @@ rtt min/avg/max/mdev = 10.100/11.200/12.300/0.900 ms\n";
         ProbeOutcome {
             success: true,
             latency_ms: Some(12.5),
+            jitter_ms: Some(0.9),
             loss_pct: 0,
             error: None,
         }
@@ -301,6 +311,41 @@ rtt min/avg/max/mdev = 20.0/25.0/30.0/5.0 ms\n";
         assert_eq!(outcome.loss_pct, 33);
         assert_eq!(outcome.latency_ms, Some(25.0));
     }
+
+
+#[test]
+    fn a_clean_ping_reports_its_jitter() {
+        let outcome = parse_ping_output(GOOD);
+
+        assert_eq!(outcome.jitter_ms, Some(0.9));
+    }
+
+    #[test]
+    fn a_ping_without_the_deviation_figure_has_no_jitter() {
+        let text = "3 packets transmitted, 3 received, 0% packet loss, time 602ms\n\
+round-trip min/avg/max = 10.1/11.2/12.3 ms\n";
+        let outcome = parse_ping_output(text);
+
+        assert!(outcome.success);
+        assert_eq!(outcome.latency_ms, Some(11.2));
+        assert_eq!(outcome.jitter_ms, None);
+    }
+
+    #[test]
+    fn a_failed_ping_has_no_jitter() {
+        assert_eq!(ProbeOutcome::failure("x").jitter_ms, None);
+    }
+
+    #[test]
+    fn the_status_follows_the_jitter_of_the_latest_probe() {
+        let after_good = run("up", &[good()]);
+        assert_eq!(after_good.jitter_ms, Some(0.9));
+
+        // a failed probe has nothing to measure, so the old figure is dropped
+        let after_failure = run("up", &[good(), bad()]);
+        assert_eq!(after_failure.jitter_ms, None);
+    }
+
 
     #[test]
     fn no_replies_is_a_failure_with_full_loss() {

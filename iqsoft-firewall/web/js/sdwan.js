@@ -226,7 +226,7 @@
     const body = clear($('healthBody'));
 
     if (!state.links.length) {
-      body.append(emptyRow(7, 'No links yet.'));
+      body.append(emptyRow(8, 'No links yet.'));
       return;
     }
 
@@ -241,6 +241,7 @@
           l.enabled && l.state === 'down' && l.last_error ? h('span', { class: 'sub', text: l.last_error }) : null),
         h('td', { class: 'num nowrap', text: checked && l.state !== 'down' ? ms(l.latency_ms) : '–' }),
         h('td', { class: 'num nowrap', text: checked && l.loss_pct !== null && l.loss_pct !== undefined ? l.loss_pct + ' %' : '–' }),
+	h('td', { class: 'num nowrap', text: checked && l.state !== 'down' && l.jitter_ms !== null && l.jitter_ms !== undefined ? ms(l.jitter_ms) : '–' }),
         h('td', { class: 'nowrap', text: l.enabled ? ago(l.last_check) : '–' }),
         h('td', { class: 'nowrap', text: l.last_change ? ago(l.last_change) : '–' })));
     });

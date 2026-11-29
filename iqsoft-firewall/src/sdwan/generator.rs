@@ -37,6 +37,11 @@ const UNKNOWN_LATENCY_MS: f64 = 1000.0;
 /// Every percent of packet loss counts like this many milliseconds of latency.
 const LOSS_PENALTY_MS: f64 = 20.0;
 
+/// Every millisecond of jitter counts like this many milliseconds of latency. Voice and
+/// video suffer more from a shaky link than from a slightly slower steady one.
+const JITTER_PENALTY: f64 = 2.0;
+
+
 /// All the data the generator needs, read from the database in one go.
 #[derive(Debug, Clone)]
 pub struct SdwanInput {
@@ -164,6 +169,7 @@ impl Plan {
         fn score(link: &SdwanLink) -> f64 {
             link.latency_ms.unwrap_or(UNKNOWN_LATENCY_MS)
                 + link.loss_pct.unwrap_or(0) as f64 * LOSS_PENALTY_MS
+                + link.jitter_ms.unwrap_or(0.0) * JITTER_PENALTY
         }
 
         self.usable()
@@ -650,6 +656,7 @@ mod tests {
             state: state.to_string(),
             latency_ms: None,
             loss_pct: None,
+            jitter_ms: None,
             last_check: None,
             last_change: None,
             last_error: None,
@@ -1009,6 +1016,25 @@ mod tests {
         let text = SdwanGenerator::render_table(&input(links, vec![fast]));
         assert_eq!(decide_lines(&text)[0], "goto pick_2 # fast");
     }
+
+     #[test]
+    fn best_quality_counts_jitter_against_a_link() {
+        let mut links = two_links();
+        links[0].latency_ms = Some(20.0);
+        links[1].latency_ms = Some(40.0);
+
+        let quiet = rule(1, "quiet", "best_quality");
+
+        let text = SdwanGenerator::render_table(&input(links.clone(), vec![quiet.clone()]));
+        assert_eq!(decide_lines(&text)[0], "goto pick_1 # quiet");
+
+        // 30 ms of jitter costs 60 ms, so the slower but steady link wins
+        links[0].jitter_ms = Some(30.0);
+        links[1].jitter_ms = Some(1.0);
+        let text = SdwanGenerator::render_table(&input(links, vec![quiet]));
+        assert_eq!(decide_lines(&text)[0], "goto pick_2 # quiet");
+    }
+
 
     #[test]
     fn best_quality_ties_go_to_the_better_priority() {

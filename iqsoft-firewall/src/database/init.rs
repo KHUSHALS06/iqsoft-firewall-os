@@ -45,6 +45,9 @@ fn physical_ports() -> Vec<String> {
 /// Port 1 is the WAN and port 4 is the LAN. With fewer than four ports the last
 /// port is used as the LAN. /etc/iqsoft/ports.conf (wan=..., lan=...) overrides this.
 fn seed_port_names() -> (String, String) {
+     if cfg!(test) {
+        return (String::from("eth0"), String::from("eth1"));
+    }
     let ports = physical_ports();
 
     let mut wan = ports.first().cloned().unwrap_or_else(|| String::from("eth0"));

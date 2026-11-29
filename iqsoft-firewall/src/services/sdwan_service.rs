@@ -582,6 +582,7 @@ mod tests {
             state: "unknown".to_string(),
             latency_ms: None,
             loss_pct: None,
+            jitter_ms: None,
             last_check: None,
             last_change: None,
             last_error: None,

@@ -1271,6 +1271,7 @@ mod tests {
         ProbeOutcome {
             success: true,
             latency_ms: Some(12.5),
+            jitter_ms: None,
             loss_pct: 0,
             error: None,
         }
@@ -1747,6 +1748,7 @@ mod tests {
         ProbeOutcome {
             success: true,
             latency_ms: Some(20.0),
+            jitter_ms: None,
             loss_pct,
             error: None,
         }

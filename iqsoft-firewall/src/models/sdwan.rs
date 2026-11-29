@@ -138,6 +138,8 @@ pub struct SdwanLink {
     #[serde(default)]
     pub loss_pct: Option<i64>,
     #[serde(default)]
+    pub jitter_ms: Option<f64>,
+    #[serde(default)]
     pub last_check: Option<i64>,
     #[serde(default)]
     pub last_change: Option<i64>,
@@ -160,6 +162,7 @@ pub struct SdwanLinkStatus {
     pub state: String,
     pub latency_ms: Option<f64>,
     pub loss_pct: Option<i64>,
+    pub jitter_ms: Option<f64>,
     pub consecutive_fail: i64,
     pub consecutive_ok: i64,
     pub last_check: Option<i64>,
