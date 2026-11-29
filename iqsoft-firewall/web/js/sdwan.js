@@ -20,6 +20,7 @@
     status: null,        // last /api/sdwan/status
     links: [],           // status.links, with live health
     rules: [],
+    apps: [],            // status.apps: the ready-made application choices
     rulesLoaded: false,
     linkKey: '',         // settings of the links as last drawn, so the table is only redrawn when they change
     tab: 'overview',
@@ -424,7 +425,15 @@
         : ' · ports ' + r.dport_start + ' to ' + r.dport_end;
     }
 
-    return [from + ' → ' + to, proto + ports];
+    const app = appByKey(r.app);
+    const kind = r.app ? (app ? app.label : String(r.app)) : proto + ports;
+    const mark = r.dscp !== null && r.dscp !== undefined ? ' · priority mark ' + r.dscp : '';
+
+    return [from + ' → ' + to, kind + mark];
+  }
+
+  function appByKey(key) {
+    return key ? (state.apps || []).find((a) => a.key === key) || null : null;
   }
 
   function sendThrough(r) {
@@ -511,8 +520,19 @@
 
     const base = rule || {
       name: '', enabled: true, position: nextPosition, src_cidr: '', dst_cidr: '', protocol: 'any',
+      app: null, dscp: null,
       dport_start: null, dport_end: null, strategy: 'link', link_id: null, on_link_down: 'fallback', comment: ''
     };
+
+    const appSelect = f('rfApp');
+    (state.apps || []).forEach((a) => appSelect.append(h('option', { value: a.key, text: a.label })));
+    if (base.app && !appByKey(base.app)) appSelect.append(h('option', { value: base.app, text: String(base.app) }));
+
+    // A mark set some other way (the API) still shows up and survives a save.
+    const dscpSelect = f('rfDscp');
+    if (base.dscp !== null && base.dscp !== undefined && !Array.from(dscpSelect.options).some((o) => o.value === String(base.dscp))) {
+      dscpSelect.append(h('option', { value: String(base.dscp), text: 'Mark ' + base.dscp }));
+    }
 
     const linkSelect = f('rfLink');
     state.links.forEach((l) => linkSelect.append(h('option', { value: String(l.id), text: l.name + ' (' + l.interface_name + ')' })));
@@ -525,6 +545,8 @@
     f('rfPosition').value = base.position;
     f('rfSrc').value = base.src_cidr || '';
     f('rfDst').value = base.dst_cidr || '';
+    appSelect.value = base.app || '';
+    dscpSelect.value = base.dscp === null || base.dscp === undefined ? '' : String(base.dscp);
     f('rfProtocol').value = base.protocol;
     f('rfPortStart').value = base.dport_start === null || base.dport_start === undefined ? '' : base.dport_start;
     f('rfPortEnd').value = base.dport_end === null || base.dport_end === undefined ? '' : base.dport_end;
@@ -537,13 +559,19 @@
     function syncFields() {
       const protocol = f('rfProtocol').value;
       const strategy = f('rfStrategy').value;
-      f('rfPortsBox').hidden = protocol !== 'tcp' && protocol !== 'udp';
+      const app = appByKey(appSelect.value);
+      f('rfAppHelp').textContent = app
+        ? 'Matches ' + app.description + '.'
+        : 'Fills in the protocol and ports for you.';
+      f('rfProtocolBox').hidden = !!appSelect.value;
+      f('rfPortsBox').hidden = !!appSelect.value || (protocol !== 'tcp' && protocol !== 'udp');
       f('rfLinkBox').hidden = strategy !== 'link';
       f('rfDownBox').hidden = strategy !== 'link';
       f('rfStrategyHelp').textContent = STRATEGY_HELP[strategy] || '';
     }
     syncFields();
 
+    appSelect.addEventListener('change', syncFields);
     f('rfProtocol').addEventListener('change', syncFields);
     f('rfStrategy').addEventListener('change', syncFields);
     root.addEventListener('input', (ev) => { if (ev.target.classList) ev.target.classList.remove('invalid'); });
@@ -571,13 +599,15 @@
       const dst = f('rfDst').value.trim();
       flag(f('rfDst'), dst !== '' && !isNetwork(dst), 'The "to" network must look like 8.8.8.0/24 (or a single address), or be empty.', problems);
 
-      const protocol = f('rfProtocol').value;
+      const app = appSelect.value || null;
+      const dscp = dscpSelect.value === '' ? null : Number(dscpSelect.value);
+      const protocol = app ? 'any' : f('rfProtocol').value;
       const strategy = f('rfStrategy').value;
 
       let portStart = null;
       let portEnd = null;
 
-      if (protocol === 'tcp' || protocol === 'udp') {
+      if (!app && (protocol === 'tcp' || protocol === 'udp')) {
         const a = f('rfPortStart').value.trim();
         const b = f('rfPortEnd').value.trim();
 
@@ -630,6 +660,8 @@
         protocol,
         dport_start: portStart,
         dport_end: portEnd,
+        app,
+        dscp,
         strategy,
         link_id: linkId,
         on_link_down: strategy === 'link' ? f('rfOnDown').value : 'fallback',
@@ -1285,6 +1317,7 @@
   function applyStatus(st, force) {
     state.status = st;
     state.links = st.links || [];
+    state.apps = st.apps || [];
 
     renderStats(st);
     renderSwitch(st);

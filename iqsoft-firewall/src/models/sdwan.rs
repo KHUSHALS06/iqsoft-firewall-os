@@ -25,6 +25,79 @@ pub const STRATEGIES: [&str; 3] = ["link", "balance", "best_quality"];
 pub const ON_LINK_DOWN: [&str; 2] = ["fallback", "block"];
 pub const LINK_STATES: [&str; 3] = ["unknown", "up", "down"];
 
+/// DSCP is the 6-bit "traffic priority" mark in the IP header.
+pub const MIN_DSCP: i64 = 0;
+pub const MAX_DSCP: i64 = 63;
+
+/// A ready-made application choice for a traffic rule. It stands for one or more groups
+/// of (protocol, destination port ranges), so the person does not have to know the ports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppPreset {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub groups: &'static [(&'static str, &'static [(u16, u16)])],
+}
+
+impl AppPreset {
+    /// For people, for example "UDP 5060-5061, 10000-20000 · TCP 5060-5061".
+    pub fn describe(&self) -> String {
+        self.groups
+            .iter()
+            .map(|(proto, ranges)| {
+                let ports: Vec<String> = ranges
+                    .iter()
+                    .map(|(a, b)| if a == b { a.to_string() } else { format!("{}-{}", a, b) })
+                    .collect();
+                format!("{} {}", proto.to_uppercase(), ports.join(", "))
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+pub const APPS: [AppPreset; 6] = [
+    AppPreset {
+        key: "voip",
+        label: "VoIP (phone calls)",
+        groups: &[("udp", &[(5060, 5061), (10000, 20000)]), ("tcp", &[(5060, 5061)])],
+    },
+    AppPreset {
+        key: "video",
+        label: "Video calls",
+        groups: &[
+            ("udp", &[(3478, 3481), (8801, 8810), (19302, 19309), (50000, 50059)]),
+            ("tcp", &[(8801, 8810)]),
+        ],
+    },
+    AppPreset {
+        key: "web",
+        label: "Web browsing",
+        groups: &[("tcp", &[(80, 80), (443, 443)]), ("udp", &[(443, 443)])],
+    },
+    AppPreset {
+        key: "remote",
+        label: "Remote access (SSH, RDP, VNC)",
+        groups: &[("tcp", &[(22, 22), (3389, 3389), (5900, 5900)]), ("udp", &[(3389, 3389)])],
+    },
+    AppPreset {
+        key: "email",
+        label: "Email",
+        groups: &[(
+            "tcp",
+            &[(25, 25), (110, 110), (143, 143), (465, 465), (587, 587), (993, 993), (995, 995)],
+        )],
+    },
+    AppPreset {
+        key: "dns",
+        label: "DNS",
+        groups: &[("udp", &[(53, 53)]), ("tcp", &[(53, 53)])],
+    },
+];
+
+pub fn app_preset(key: &str) -> Option<&'static AppPreset> {
+    APPS.iter().find(|a| a.key == key)
+}
+
 /// Packet marks used to steer traffic to a link.
 ///
 /// SD-WAN owns bits 16-23 of the packet mark (0x00FF0000). The SNI filter uses
@@ -185,6 +258,13 @@ pub struct SdwanRule {
     pub protocol: String,
     pub dport_start: Option<i64>,
     pub dport_end: Option<i64>,
+    /// A ready-made application choice (see `APPS`). When set it replaces the protocol
+    /// and the ports.
+    #[serde(default)]
+    pub app: Option<String>,
+    /// Match only traffic carrying this DSCP priority mark (0 to 63).
+    #[serde(default)]
+    pub dscp: Option<i64>,
     #[serde(default = "default_strategy")]
     pub strategy: String,
     pub link_id: Option<i64>,
@@ -251,7 +331,41 @@ mod tests {
         assert_eq!(rule.on_link_down, "fallback");
         assert_eq!(rule.src_cidr, None);
         assert_eq!(rule.link_id, None);
+        assert_eq!(rule.app, None);
+        assert_eq!(rule.dscp, None);
         assert!(!rule.has_ports());
+    }
+
+    #[test]
+    fn every_application_has_a_unique_key_and_sane_ports() {
+        let mut keys: Vec<&str> = APPS.iter().map(|a| a.key).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), APPS.len());
+
+        for app in APPS.iter() {
+            assert!(!app.groups.is_empty(), "{}", app.key);
+            assert!(app.key.chars().all(|c| c.is_ascii_lowercase()), "{}", app.key);
+
+            for (proto, ranges) in app.groups {
+                assert!(*proto == "tcp" || *proto == "udp", "{}", app.key);
+                assert!(!ranges.is_empty(), "{}", app.key);
+
+                for (a, b) in ranges.iter() {
+                    assert!(*a >= 1 && a <= b, "{} {}-{}", app.key, a, b);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_application_is_described_in_plain_words() {
+        assert_eq!(
+            app_preset("voip").unwrap().describe(),
+            "UDP 5060-5061, 10000-20000 · TCP 5060-5061"
+        );
+        assert_eq!(app_preset("web").unwrap().describe(), "TCP 80, 443 · UDP 443");
+        assert!(app_preset("nope").is_none());
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //!     long, how many bytes), read with one `swanctl --list-sas` for all tunnels
 //!   - the routing view (is the OSPF neighbour on the tunnel in the Full state), read with
 //!     one `vtysh ... json` for all tunnels
-//!   - the quality (latency and loss), by pinging the far end of the tunnel through the
+//!   - the quality (latency, jitter and loss), by pinging the far end of the tunnel through the
 //!     tunnel interface, about every five seconds
 //!
 //! The result goes through `next_status`, so one lost ping never flips a tunnel: it goes
@@ -15,7 +15,7 @@
 //! dead peer detection before it dropped the SA).
 //!
 //! The quality also drives the OSPF cost. The probes of the last ten rounds are averaged
-//! and put into one of four bands. A worse band is applied after two rounds in a row, a
+//! and put into one of four bands (the worst of the loss, latency and jitter bands). A worse band is applied after two rounds in a row, a
 //! better one only after four, so a bad minute does not make traffic jump between paths.
 //! The cost is the configured one times 1, 2, 4 or 10, and is changed live through vtysh
 //! (nothing is committed or restarted). While a tunnel stays in a bad band the cost is sent
@@ -103,6 +103,7 @@ fn blank_status(tunnel_id: i64) -> OverlayTunnelStatus {
         child_state: "unknown".to_string(),
         routing_state: "unknown".to_string(),
         latency_ms: None,
+        jitter_ms: None,
         loss_pct: None,
         uptime_secs: None,
         bytes_in: None,
@@ -444,6 +445,7 @@ pub fn next_status(
         next.consecutive_ok = 0;
         next.consecutive_fail = previous.consecutive_fail.saturating_add(1);
         next.latency_ms = None;
+        next.jitter_ms = None;
         next.loss_pct = None;
 
         let message = match observation.error.as_deref() {
@@ -457,12 +459,14 @@ pub fn next_status(
             next.consecutive_ok = previous.consecutive_ok.saturating_add(1);
             next.consecutive_fail = 0;
             next.latency_ms = ping.latency_ms;
+            next.jitter_ms = ping.jitter_ms;
             next.loss_pct = Some(ping.loss_pct);
             next.last_error = None;
         } else {
             next.consecutive_fail = previous.consecutive_fail.saturating_add(1);
             next.consecutive_ok = 0;
             next.latency_ms = None;
+            next.jitter_ms = None;
             next.loss_pct = Some(ping.loss_pct);
             next.last_error = ping.error.as_deref().map(limit_error);
         }
@@ -529,6 +533,20 @@ pub fn latency_band(latency_ms: f64) -> u8 {
     }
 }
 
+/// Jitter is how much the delay wobbles from one probe to the next. Voice and video
+/// suffer from it long before a tunnel looks slow, so it gets its own bands.
+pub fn jitter_band(jitter_ms: f64) -> u8 {
+    if jitter_ms < 30.0 {
+        0
+    } else if jitter_ms < 75.0 {
+        1
+    } else if jitter_ms < 150.0 {
+        2
+    } else {
+        3
+    }
+}
+
 /// The OSPF cost for a quality band: the configured cost times the band's factor, kept
 /// inside what OSPF accepts.
 pub fn cost_for(configured: i64, band: u8) -> i64 {
@@ -543,11 +561,11 @@ pub fn cost_for(configured: i64, band: u8) -> i64 {
 struct Sample {
     loss_pct: i64,
     latency_ms: Option<f64>,
+    jitter_ms: Option<f64>,
 }
 
-/// The band of the average of the last probes: the worse of the loss band and the
-/// latency band.
-
+/// The band of the average of the last probes: the worst of the loss band, the latency
+/// band and the jitter band.
 fn measured_band(window: &VecDeque<Sample>) -> u8 {
     if window.is_empty() {
         return 0;
@@ -576,7 +594,15 @@ fn measured_band(window: &VecDeque<Sample>) -> u8 {
         latency_band(latencies.iter().sum::<f64>() / latencies.len() as f64)
     };
 
-    loss_band(loss).max(latency_band)
+    // A probe that did not measure jitter does not count as steady or as shaky.
+    let jitters: Vec<f64> = window.iter().filter_map(|s| s.jitter_ms).collect();
+    let jitter_band = if jitters.is_empty() {
+        0
+    } else {
+        jitter_band(jitters.iter().sum::<f64>() / jitters.len() as f64)
+    };
+
+    loss_band(loss).max(latency_band).max(jitter_band)
 }
 
 /// Decides when a new band is applied. Worse needs WORSEN_AFTER rounds in a row, better
@@ -933,6 +959,7 @@ where
             memory.window.push_back(Sample {
                 loss_pct: ping.loss_pct,
                 latency_ms: ping.latency_ms,
+                jitter_ms: ping.jitter_ms,
             });
 
             while memory.window.len() > WINDOW {
@@ -1271,7 +1298,7 @@ mod tests {
         ProbeOutcome {
             success: true,
             latency_ms: Some(12.5),
-            jitter_ms: None,
+            jitter_ms: Some(0.9),
             loss_pct: 0,
             error: None,
         }
@@ -1299,6 +1326,19 @@ mod tests {
         assert_eq!(next.last_error.as_deref(), Some(NOT_ESTABLISHED));
         assert_eq!(next.last_change, Some(100));
         assert_eq!(next.latency_ms, None);
+        assert_eq!(next.jitter_ms, None);
+    }
+
+    #[test]
+    fn the_jitter_follows_the_latest_probe() {
+        let mut up = status_in("up");
+        up.jitter_ms = Some(4.0);
+
+        let after_good = next_status(&up, &with_ping(carrying(), good()), 100);
+        assert_eq!(after_good.jitter_ms, Some(0.9));
+
+        let after_failure = next_status(&after_good, &with_ping(carrying(), bad()), 105);
+        assert_eq!(after_failure.jitter_ms, None);
     }
 
     #[test]
@@ -1343,6 +1383,7 @@ mod tests {
 
         assert_eq!(next.state, "up");
         assert_eq!(next.latency_ms, Some(12.5));
+        assert_eq!(next.jitter_ms, Some(0.9));
         assert_eq!(next.loss_pct, Some(0));
         assert_eq!(next.uptime_secs, Some(120));
         assert_eq!(next.bytes_in, Some(1234));
@@ -1483,6 +1524,7 @@ mod tests {
             window.push_back(Sample {
                 loss_pct: loss,
                 latency_ms: Some(20.0),
+                jitter_ms: None,
             });
         }
         // 20% average loss
@@ -1493,6 +1535,7 @@ mod tests {
             .map(|_| Sample {
                 loss_pct: 0,
                 latency_ms: Some(300.0),
+                jitter_ms: None,
             })
             .collect();
         assert_eq!(measured_band(&slow), 2);
@@ -1502,11 +1545,65 @@ mod tests {
             .map(|_| Sample {
                 loss_pct: 100,
                 latency_ms: None,
+                jitter_ms: None,
             })
             .collect();
         assert_eq!(measured_band(&dead), 3);
 
         assert_eq!(measured_band(&VecDeque::new()), 0);
+    }
+
+    #[test]
+    fn the_jitter_bands_start_at_thirty_milliseconds() {
+        assert_eq!(jitter_band(0.0), 0);
+        assert_eq!(jitter_band(29.9), 0);
+        assert_eq!(jitter_band(30.0), 1);
+        assert_eq!(jitter_band(74.9), 1);
+        assert_eq!(jitter_band(75.0), 2);
+        assert_eq!(jitter_band(149.9), 2);
+        assert_eq!(jitter_band(150.0), 3);
+    }
+
+    #[test]
+    fn a_shaky_but_fast_and_clean_tunnel_gets_a_worse_band() {
+        let shaky: VecDeque<Sample> = (0..4)
+            .map(|_| Sample {
+                loss_pct: 0,
+                latency_ms: Some(20.0),
+                jitter_ms: Some(90.0),
+            })
+            .collect();
+        assert_eq!(measured_band(&shaky), 2);
+
+        let steady: VecDeque<Sample> = (0..4)
+            .map(|_| Sample {
+                loss_pct: 0,
+                latency_ms: Some(20.0),
+                jitter_ms: Some(1.0),
+            })
+            .collect();
+        assert_eq!(measured_band(&steady), 0);
+
+        // loss and latency still count when they are worse than the jitter
+        let slow: VecDeque<Sample> = (0..4)
+            .map(|_| Sample {
+                loss_pct: 0,
+                latency_ms: Some(300.0),
+                jitter_ms: Some(40.0),
+            })
+            .collect();
+        assert_eq!(measured_band(&slow), 2);
+
+        // probes without a jitter figure are ignored, not counted as zero
+        let mixed: VecDeque<Sample> = [None, Some(100.0), None, Some(100.0)]
+            .into_iter()
+            .map(|jitter_ms| Sample {
+                loss_pct: 0,
+                latency_ms: Some(20.0),
+                jitter_ms,
+            })
+            .collect();
+        assert_eq!(measured_band(&mixed), 2);
     }
 
     #[test]
@@ -1775,6 +1872,7 @@ mod tests {
         assert_eq!(one.bytes_in, Some(1234));
         assert_eq!(one.bytes_out, Some(5678));
         assert_eq!(one.latency_ms, Some(12.5));
+        assert_eq!(one.jitter_ms, Some(0.9));
         assert_eq!(one.loss_pct, Some(0));
         assert_eq!(one.applied_cost, Some(10));
         assert_eq!(one.last_check, Some(1000));

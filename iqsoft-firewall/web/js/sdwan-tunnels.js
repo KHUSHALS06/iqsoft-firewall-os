@@ -174,7 +174,7 @@
     const body = clear($('tunnelBody'));
 
     if (!state.tunnels.length) {
-      body.append(emptyRow(9, 'No tunnels yet. Press "Add tunnel" to create the first one.'));
+      body.append(emptyRow(10, 'No tunnels yet. Press "Add tunnel" to create the first one.'));
       return;
     }
 
@@ -196,6 +196,7 @@
           t.enabled ? h('span', { class: 'sub', text: detailText(t) }) : null),
         h('td', { class: 'num nowrap', text: live ? ms(t.latency_ms) : '–' }),
         h('td', { class: 'num nowrap', text: live && t.loss_pct !== null && t.loss_pct !== undefined ? t.loss_pct + ' %' : '–' }),
+        h('td', { class: 'num nowrap', text: live && t.jitter_ms !== null && t.jitter_ms !== undefined ? ms(t.jitter_ms) : '–' }),
         h('td', { class: 'nowrap' },
           h('span', { text: live ? '↓ ' + bytes(t.bytes_in) : '–' }),
           live ? h('span', { class: 'sub', text: '↑ ' + bytes(t.bytes_out) + ' · up ' + duration(t.uptime_secs) }) : null),

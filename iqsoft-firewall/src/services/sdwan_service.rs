@@ -1,5 +1,5 @@
 use crate::models::sdwan::{
-    SdwanLink, SdwanRule, SdwanSettings, MAX_COMMENT_LEN, MAX_LINKS, MAX_NAME_LEN,
+    app_preset, SdwanLink, SdwanRule, SdwanSettings, APPS, MAX_DSCP, MIN_DSCP, MAX_COMMENT_LEN, MAX_LINKS, MAX_NAME_LEN,
     MAX_PRIORITY, MAX_PROBE_INTERVAL_SECS, MAX_PROBE_TIMEOUT_SECS, MAX_RULES, MAX_THRESHOLD,
     MAX_WEIGHT, MIN_PRIORITY, MIN_PROBE_INTERVAL_SECS, MIN_PROBE_TIMEOUT_SECS, MIN_THRESHOLD,
     MIN_WEIGHT, ON_LINK_DOWN, PROTOCOLS, STRATEGIES,
@@ -362,6 +362,16 @@ impl SdwanService {
             rule.dport_end = rule.dport_start;
         }
 
+        // An application choice brings its own protocol and ports, so whatever was
+        // sent for those is dropped.
+        rule.app = Self::clean_optional(rule.app.take()).map(|a| a.to_lowercase());
+
+        if rule.app.is_some() {
+            rule.protocol = "any".to_string();
+            rule.dport_start = None;
+            rule.dport_end = None;
+        }
+
         // Only a "link" rule names a link.
         if rule.strategy != "link" {
             rule.link_id = None;
@@ -389,6 +399,32 @@ impl SdwanService {
 
         if let Some(dst) = &rule.dst_cidr {
             Self::validate_network(dst, "Destination")?;
+        }
+
+        if let Some(app) = &rule.app {
+            if app_preset(app).is_none() {
+                let known: Vec<&str> = APPS.iter().map(|a| a.key).collect();
+                return Err(format!(
+                    "Application '{}' is not known (use {})",
+                    app,
+                    known.join(", ")
+                ));
+            }
+
+            if rule.protocol != "any" || rule.dport_start.is_some() || rule.dport_end.is_some() {
+                return Err(
+                    "Choose either an application or a protocol with ports, not both".into(),
+                );
+            }
+        }
+
+        if let Some(dscp) = rule.dscp {
+            if !(MIN_DSCP..=MAX_DSCP).contains(&dscp) {
+                return Err(format!(
+                    "The priority mark (DSCP) must be between {} and {}",
+                    MIN_DSCP, MAX_DSCP
+                ));
+            }
         }
 
         if !PROTOCOLS.contains(&rule.protocol.as_str()) {
@@ -600,6 +636,8 @@ mod tests {
             protocol: "any".to_string(),
             dport_start: None,
             dport_end: None,
+            app: None,
+            dscp: None,
             strategy: "balance".to_string(),
             link_id: None,
             on_link_down: "fallback".to_string(),
@@ -819,6 +857,54 @@ mod tests {
             r.dst_cidr = Some(net.to_string());
             assert!(rule_check(r).is_err(), "dst {}", net);
         }
+    }
+
+    #[test]
+    fn an_application_replaces_the_protocol_and_the_ports() {
+        let mut r = rule("voip");
+        r.app = Some(" VoIP ".to_string());
+        r.protocol = "tcp".to_string();
+        r.dport_start = Some(80);
+        r.dport_end = Some(90);
+
+        SdwanService::normalize_rule(&mut r);
+
+        assert_eq!(r.app.as_deref(), Some("voip"));
+        assert_eq!(r.protocol, "any");
+        assert_eq!(r.dport_start, None);
+        assert_eq!(r.dport_end, None);
+        assert!(SdwanService::validate_rule(&r).is_ok());
+
+        let mut empty = rule("x");
+        empty.app = Some("  ".to_string());
+        SdwanService::normalize_rule(&mut empty);
+        assert_eq!(empty.app, None);
+    }
+
+    #[test]
+    fn an_unknown_application_or_a_mix_with_ports_is_refused() {
+        let mut unknown = rule("x");
+        unknown.app = Some("gaming".to_string());
+        let err = SdwanService::validate_rule(&unknown).unwrap_err();
+        assert!(err.contains("gaming"), "{}", err);
+
+        let mut mixed = rule("y");
+        mixed.app = Some("web".to_string());
+        mixed.protocol = "tcp".to_string();
+        mixed.dport_start = Some(443);
+        mixed.dport_end = Some(443);
+        assert!(SdwanService::validate_rule(&mixed).is_err());
+    }
+
+    #[test]
+    fn the_priority_mark_must_be_between_0_and_63() {
+        for (value, ok) in [(0, true), (46, true), (63, true), (-1, false), (64, false)] {
+            let mut r = rule("m");
+            r.dscp = Some(value);
+            assert_eq!(SdwanService::validate_rule(&r).is_ok(), ok, "dscp {}", value);
+        }
+
+        assert!(SdwanService::validate_rule(&rule("none")).is_ok());
     }
 
     #[test]

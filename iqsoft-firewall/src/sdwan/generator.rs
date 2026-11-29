@@ -1,5 +1,5 @@
 use crate::models::sdwan::{
-    link_mark, link_table, SdwanLink, SdwanRule, MARK_MASK, MAX_LINKS,
+    app_preset, link_mark, link_table, SdwanLink, SdwanRule, MARK_MASK, MAX_LINKS,
 };
 use crate::repository::network_config_repository::NetworkConfigRepository;
 use crate::repository::sdwan_repository::SdwanRepository;
@@ -233,7 +233,7 @@ impl Plan {
         out.push_str("    chain decide {\n");
 
         for rule in &self.rules {
-            if let Some(line) = self.rule_line(rule, &default_target) {
+            for line in self.rule_lines(rule, &default_target) {
                 out.push_str("        ");
                 out.push_str(&line);
                 out.push('\n');
@@ -351,8 +351,10 @@ impl Plan {
         out
     }
 
-    /// One line of the `decide` chain, or None when the rule has nothing to do right now.
-    fn rule_line(&self, rule: &SdwanRule, default_target: &Option<Target>) -> Option<String> {
+    /// The lines of the `decide` chain for one rule: normally one, one per protocol group
+    /// when the rule uses an application choice, and none when the rule has nothing to do
+    /// right now.
+    fn rule_lines(&self, rule: &SdwanRule, default_target: &Option<Target>) -> Vec<String> {
         let target: Option<Target> = match rule.strategy.as_str() {
             "link" => {
                 let pinned = rule
@@ -363,10 +365,10 @@ impl Plan {
                 match pinned {
                     Some(s) => Some(Target::Single(s.slot)),
                     None if rule.on_link_down == "block" => {
-                        return Some(with_comment(
-                            join_match(&rule_match(rule), "drop"),
-                            &rule.name,
-                        ));
+                        return rule_matches(rule)
+                            .iter()
+                            .map(|m| with_comment(join_match(m, "drop"), &rule.name))
+                            .collect();
                     }
                     None => default_target.clone(),
                 }
@@ -375,12 +377,16 @@ impl Plan {
             _ => default_target.clone(),
         };
 
-        let target = target?;
+        let Some(target) = target else {
+            return Vec::new();
+        };
 
-        Some(with_comment(
-            join_match(&rule_match(rule), &action(&target)),
-            &rule.name,
-        ))
+        let action = action(&target);
+
+        rule_matches(rule)
+            .iter()
+            .map(|m| with_comment(join_match(m, &action), &rule.name))
+            .collect()
     }
 
     // ----------------------------------------------------------- ip commands
@@ -474,6 +480,10 @@ fn rule_match(rule: &SdwanRule) -> String {
         parts.push(format!("ip daddr {}", canonical_network(dst)));
     }
 
+    if let Some(dscp) = rule.dscp {
+        parts.push(format!("ip dscp {}", dscp));
+    }
+
     match rule.protocol.as_str() {
         proto @ ("tcp" | "udp") => match (rule.dport_start, rule.dport_end) {
             (Some(start), Some(end)) if start == end => {
@@ -489,6 +499,48 @@ fn rule_match(rule: &SdwanRule) -> String {
     }
 
     parts.join(" ")
+}
+
+/// "443", "10000-20000" or "{ 80, 443 }", the way nftables wants a port list.
+fn port_list(ranges: &[(u16, u16)]) -> String {
+    let items: Vec<String> = ranges
+        .iter()
+        .map(|(a, b)| if a == b { a.to_string() } else { format!("{}-{}", a, b) })
+        .collect();
+
+    if items.len() == 1 {
+        items[0].clone()
+    } else {
+        format!("{{ {} }}", items.join(", "))
+    }
+}
+
+/// What one rule matches. A rule with an application choice matches once per protocol
+/// group of the application (nftables cannot say "UDP on these ports or TCP on those" in
+/// one line); every other rule is a single match.
+fn rule_matches(rule: &SdwanRule) -> Vec<String> {
+    let preset = rule.app.as_deref().and_then(app_preset);
+
+    let Some(preset) = preset else {
+        return vec![rule_match(rule)];
+    };
+
+    // The addresses and the priority mark are the same for every group.
+    let base = rule_match(rule);
+
+    preset
+        .groups
+        .iter()
+        .map(|(proto, ranges)| {
+            let ports = format!("{} dport {}", proto, port_list(ranges));
+
+            if base.is_empty() {
+                ports
+            } else {
+                format!("{} {}", base, ports)
+            }
+        })
+        .collect()
 }
 
 fn join_match(matching: &str, action: &str) -> String {
@@ -674,6 +726,8 @@ mod tests {
             protocol: "any".to_string(),
             dport_start: None,
             dport_end: None,
+            app: None,
+            dscp: None,
             strategy: strategy.to_string(),
             link_id: None,
             on_link_down: "fallback".to_string(),
@@ -895,6 +949,89 @@ mod tests {
                 "goto pick_1",
             ]
         );
+    }
+
+    #[test]
+    fn an_application_rule_matches_once_per_protocol_group() {
+        let mut voip = rule(1, "voip", "link");
+        voip.link_id = Some(2);
+        voip.app = Some("voip".to_string());
+
+        let mut web = rule(2, "web", "balance");
+        web.app = Some("web".to_string());
+        web.src_cidr = Some("192.168.10.0/24".to_string());
+
+        let text = SdwanGenerator::render_table(&input(two_links(), vec![voip, web]));
+
+        assert_eq!(
+            decide_lines(&text),
+            vec![
+                "udp dport { 5060-5061, 10000-20000 } goto pick_2 # voip",
+                "tcp dport 5060-5061 goto pick_2 # voip",
+                "ip saddr 192.168.10.0/24 tcp dport { 80, 443 } goto pick_1 # web",
+                "ip saddr 192.168.10.0/24 udp dport 443 goto pick_1 # web",
+                "goto pick_1",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_priority_mark_is_matched_with_or_without_ports() {
+        let mut voice = rule(1, "voice", "balance");
+        voice.dscp = Some(46);
+
+        let mut marked_web = rule(2, "marked web", "balance");
+        marked_web.protocol = "tcp".to_string();
+        marked_web.dport_start = Some(443);
+        marked_web.dscp = Some(0);
+        marked_web.dst_cidr = Some("203.0.113.0/24".to_string());
+
+        let mut video = rule(3, "video", "balance");
+        video.app = Some("dns".to_string());
+        video.dscp = Some(34);
+
+        let text = SdwanGenerator::render_table(&input(
+            two_links(),
+            vec![voice, marked_web, video],
+        ));
+
+        assert_eq!(
+            decide_lines(&text),
+            vec![
+                "ip dscp 46 goto pick_1 # voice",
+                "ip daddr 203.0.113.0/24 ip dscp 0 tcp dport 443 goto pick_1 # marked web",
+                "ip dscp 34 udp dport 53 goto pick_1 # video",
+                "ip dscp 34 tcp dport 53 goto pick_1 # video",
+                "goto pick_1",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_blocking_application_rule_drops_every_protocol_group() {
+        let mut voip = rule(1, "voip", "link");
+        voip.link_id = Some(2);
+        voip.app = Some("voip".to_string());
+        voip.on_link_down = "block".to_string();
+
+        let mut links = two_links();
+        links[1].state = "down".to_string();
+
+        let text = SdwanGenerator::render_table(&input(links, vec![voip]));
+
+        let lines = decide_lines(&text);
+        assert_eq!(lines[0], "udp dport { 5060-5061, 10000-20000 } drop # voip");
+        assert_eq!(lines[1], "tcp dport 5060-5061 drop # voip");
+    }
+
+    #[test]
+    fn a_rule_with_an_unknown_application_is_skipped() {
+        let mut odd = rule(1, "odd", "balance");
+        odd.app = Some("gaming".to_string());
+
+        let text = SdwanGenerator::render_table(&input(two_links(), vec![odd]));
+
+        assert_eq!(decide_lines(&text), vec!["goto pick_1"]);
     }
 
     #[test]

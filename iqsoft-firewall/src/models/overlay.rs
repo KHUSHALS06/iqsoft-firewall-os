@@ -168,6 +168,8 @@ pub struct OverlayTunnel {
     #[serde(default)]
     pub latency_ms: Option<f64>,
     #[serde(default)]
+    pub jitter_ms: Option<f64>,
+    #[serde(default)]
     pub loss_pct: Option<i64>,
     #[serde(default)]
     pub uptime_secs: Option<i64>,
@@ -217,6 +219,7 @@ pub struct OverlayTunnelStatus {
     pub child_state: String,
     pub routing_state: String,
     pub latency_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
     pub loss_pct: Option<i64>,
     pub uptime_secs: Option<i64>,
     pub bytes_in: Option<i64>,
@@ -259,6 +262,7 @@ mod tests {
         assert_eq!(t.child_state, "unknown");
         assert_eq!(t.routing_state, "unknown");
         assert_eq!(t.latency_ms, None);
+        assert_eq!(t.jitter_ms, None);
     }
 
     #[test]

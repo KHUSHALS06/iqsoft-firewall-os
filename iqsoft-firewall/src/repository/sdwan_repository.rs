@@ -14,7 +14,7 @@ const LINK_SELECT: &str = r#"
 
 const RULE_COLUMNS: &str = r#"
     id, name, enabled, position, src_cidr, dst_cidr, protocol,
-    dport_start, dport_end, strategy, link_id, on_link_down, comment
+    dport_start, dport_end, app, dscp, strategy, link_id, on_link_down, comment
 "#;
 
 pub struct SdwanRepository;
@@ -56,6 +56,8 @@ impl SdwanRepository {
             protocol: row.get("protocol"),
             dport_start: row.get("dport_start"),
             dport_end: row.get("dport_end"),
+            app: row.get("app"),
+            dscp: row.get("dscp"),
             strategy: row.get("strategy"),
             link_id: row.get("link_id"),
             on_link_down: row.get("on_link_down"),
@@ -368,9 +370,9 @@ impl SdwanRepository {
             r#"
             INSERT INTO sdwan_rules (
                 name, enabled, position, src_cidr, dst_cidr, protocol,
-                dport_start, dport_end, strategy, link_id, on_link_down, comment
+                dport_start, dport_end, app, dscp, strategy, link_id, on_link_down, comment
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&rule.name)
@@ -381,6 +383,8 @@ impl SdwanRepository {
         .bind(&rule.protocol)
         .bind(rule.dport_start)
         .bind(rule.dport_end)
+        .bind(&rule.app)
+        .bind(rule.dscp)
         .bind(&rule.strategy)
         .bind(rule.link_id)
         .bind(&rule.on_link_down)
@@ -409,6 +413,8 @@ impl SdwanRepository {
                 protocol = ?,
                 dport_start = ?,
                 dport_end = ?,
+                app = ?,
+                dscp = ?,
                 strategy = ?,
                 link_id = ?,
                 on_link_down = ?,
@@ -424,6 +430,8 @@ impl SdwanRepository {
         .bind(&rule.protocol)
         .bind(rule.dport_start)
         .bind(rule.dport_end)
+        .bind(&rule.app)
+        .bind(rule.dscp)
         .bind(&rule.strategy)
         .bind(rule.link_id)
         .bind(&rule.on_link_down)
@@ -498,6 +506,8 @@ mod tests {
             protocol: "any".to_string(),
             dport_start: None,
             dport_end: None,
+            app: None,
+            dscp: None,
             strategy: "balance".to_string(),
             link_id: None,
             on_link_down: "fallback".to_string(),
@@ -712,6 +722,31 @@ mod tests {
 
         assert!(SdwanRepository::get_rule_by_name(&pool, "VOICE").await.unwrap().is_some());
         assert!(SdwanRepository::get_rule_by_name(&pool, "nope").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_application_and_a_priority_mark_round_trip_and_can_be_changed() {
+        let pool = memory_pool().await;
+
+        let mut calls = rule("calls", 5);
+        calls.strategy = "balance".to_string();
+        calls.app = Some("voip".to_string());
+        calls.dscp = Some(46);
+
+        let id = SdwanRepository::add_rule(&pool, &calls).await.unwrap();
+
+        let got = SdwanRepository::get_rule(&pool, id).await.unwrap().unwrap();
+        assert_eq!(got.app.as_deref(), Some("voip"));
+        assert_eq!(got.dscp, Some(46));
+
+        let mut changed = got.clone();
+        changed.app = None;
+        changed.dscp = Some(0);
+        assert_eq!(SdwanRepository::update_rule(&pool, id, &changed).await.unwrap(), 1);
+
+        let got = SdwanRepository::get_rule(&pool, id).await.unwrap().unwrap();
+        assert_eq!(got.app, None);
+        assert_eq!(got.dscp, Some(0));
     }
 
     #[tokio::test]

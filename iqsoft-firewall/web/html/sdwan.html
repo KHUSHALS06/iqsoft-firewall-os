@@ -254,6 +254,7 @@
               <th>Status</th>
               <th class="num">Delay</th>
               <th class="num">Loss</th>
+              <th class="num">Jitter</th>
               <th>Traffic</th>
               <th class="num">Path cost</th>
               <th></th>
@@ -395,6 +396,33 @@
         </label>
 
         <label class="fld">
+          <span>Application (optional)</span>
+          <span class="select-wrap">
+            <select id="rfApp" class="in">
+              <option value="">None - I will choose the protocol and ports</option>
+            </select>
+          </span>
+          <small id="rfAppHelp">Fills in the protocol and ports for you.</small>
+        </label>
+
+        <label class="fld">
+          <span>Traffic priority mark (optional)</span>
+          <span class="select-wrap">
+            <select id="rfDscp" class="in">
+              <option value="">Any</option>
+              <option value="46">Voice (EF, 46)</option>
+              <option value="34">Video (AF41, 34)</option>
+              <option value="40">Interactive video (CS5, 40)</option>
+              <option value="26">Business apps (AF31, 26)</option>
+              <option value="24">Call signalling (CS3, 24)</option>
+              <option value="8">Background (CS1, 8)</option>
+              <option value="0">Normal (0)</option>
+            </select>
+          </span>
+          <small>Matches only traffic that already carries this priority mark (DSCP). It is read on the first packet of each connection.</small>
+        </label>
+
+        <label class="fld" id="rfProtocolBox">
           <span>Protocol</span>
           <span class="select-wrap">
             <select id="rfProtocol" class="in">
@@ -556,7 +584,7 @@
         <label class="fld">
           <span>Path cost (1 to 60000)</span>
           <input id="tfCost" class="in" type="number" min="1" max="60000" step="1">
-          <small>Lower is preferred. The firewall raises it automatically when the tunnel gets slow or lossy.</small>
+          <small>Lower is preferred. The firewall raises it automatically when the tunnel gets slow, lossy or shaky (high jitter).</small>
         </label>
 
         <label class="fld">

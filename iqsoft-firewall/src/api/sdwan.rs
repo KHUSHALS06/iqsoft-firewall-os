@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::{
     app_state::AppState,
-    models::sdwan::{SdwanLink, SdwanRule, SdwanSettings},
+    models::sdwan::{SdwanLink, SdwanRule, SdwanSettings, APPS},
     sdwan::{commit::SdwanCommit, generator::SdwanGenerator, monitor},
     services::sdwan_service::SdwanService,
 };
@@ -169,6 +169,14 @@ pub async fn status(State(state): State<AppState>) -> impl IntoResponse {
         "rules_total": rules.len(),
         "rules_enabled": rules.iter().filter(|rule| rule.enabled).count(),
         "links": links,
+        "apps": APPS
+            .iter()
+            .map(|app| json!({
+                "key": app.key,
+                "label": app.label,
+                "description": app.describe(),
+            }))
+            .collect::<Vec<_>>(),
     });
 
     (StatusCode::OK, Json(report))

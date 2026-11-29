@@ -3,6 +3,14 @@ use sqlx::{Row, SqlitePool};
 /// How the jitter column is declared, for new tables and for ones that predate it.
 const JITTER_COLUMN: &str = "REAL CHECK (jitter_ms IS NULL OR jitter_ms >= 0)";
 
+/// The application choice of a traffic rule. The words are the keys of `APPS`; a test
+/// keeps the two in step.
+const APP_COLUMN: &str =
+    "TEXT CHECK (app IS NULL OR app IN ('voip', 'video', 'web', 'remote', 'email', 'dns'))";
+
+/// The DSCP priority mark a traffic rule matches.
+const DSCP_COLUMN: &str = "INTEGER CHECK (dscp IS NULL OR dscp BETWEEN 0 AND 63)";
+
 /// Adds a column to an existing table when an older database does not have it yet.
 /// Only fixed names from this module are passed in, never user input.
 pub(crate) async fn add_column_if_missing(
@@ -148,6 +156,11 @@ pub async fn create_sdwan_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    // The application and DSCP columns came later, so new and older databases both get
+    // them here.
+    add_column_if_missing(pool, "sdwan_rules", "app", APP_COLUMN).await?;
+    add_column_if_missing(pool, "sdwan_rules", "dscp", DSCP_COLUMN).await?;
+
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_sdwan_rules_position ON sdwan_rules(position, id);",
     )
@@ -227,6 +240,7 @@ pub async fn create_sdwan_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
                               CHECK (routing_state IN ('unknown', 'down', 'forming', 'full')),
             latency_ms        REAL,
             loss_pct          INTEGER CHECK (loss_pct IS NULL OR loss_pct BETWEEN 0 AND 100),
+            jitter_ms         REAL CHECK (jitter_ms IS NULL OR jitter_ms >= 0),
             uptime_secs       INTEGER,
             bytes_in          INTEGER,
             bytes_out         INTEGER,
@@ -242,6 +256,9 @@ pub async fn create_sdwan_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+
+    // Databases made before the tunnel jitter was measured do not have the column yet.
+    add_column_if_missing(pool, "sdwan_tunnel_status", "jitter_ms", JITTER_COLUMN).await?;
 
     Ok(())
 }
@@ -374,6 +391,150 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(has_column, 1);
+    }
+
+    #[tokio::test]
+    async fn the_tunnel_status_keeps_a_jitter_that_is_never_negative() {
+        let pool = memory_pool().await;
+        add_link(&pool, "ISP1", "enp3s0").await;
+
+        sqlx::query(
+            "INSERT INTO sdwan_tunnels (id, name, link_id, remote_address, inner_local, inner_remote, psk)
+             VALUES (1, 'hq', 1, '203.0.113.10', '10.255.0.1/30', '10.255.0.2', 'a-long-enough-secret')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query("INSERT INTO sdwan_tunnel_status (tunnel_id, jitter_ms) VALUES (1, 3.5)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let jitter: Option<f64> =
+            sqlx::query_scalar("SELECT jitter_ms FROM sdwan_tunnel_status WHERE tunnel_id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(jitter, Some(3.5));
+
+        let negative = sqlx::query("UPDATE sdwan_tunnel_status SET jitter_ms = -1 WHERE tunnel_id = 1")
+            .execute(&pool)
+            .await;
+        assert!(negative.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_older_tunnel_status_table_gets_the_jitter_column() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "CREATE TABLE sdwan_tunnel_status (
+                tunnel_id INTEGER PRIMARY KEY,
+                state TEXT NOT NULL DEFAULT 'unknown',
+                latency_ms REAL,
+                loss_pct INTEGER
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        create_sdwan_tables(&pool).await.unwrap();
+        // running it again must be harmless
+        create_sdwan_tables(&pool).await.unwrap();
+
+        let has_column: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('sdwan_tunnel_status') WHERE name = 'jitter_ms'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(has_column, 1);
+    }
+
+    #[tokio::test]
+    async fn a_rule_can_name_an_application_and_a_priority_mark() {
+        use crate::models::sdwan::APPS;
+
+        let pool = memory_pool().await;
+        add_link(&pool, "ISP1", "enp3s0").await;
+
+        for (n, app) in APPS.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO sdwan_rules (name, strategy, link_id, app, dscp)
+                 VALUES (?, 'link', 1, ?, 46)",
+            )
+            .bind(format!("rule{}", n))
+            .bind(app.key)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{} was refused: {}", app.key, e));
+        }
+
+        let unknown = sqlx::query(
+            "INSERT INTO sdwan_rules (name, strategy, link_id, app) VALUES ('x', 'link', 1, 'gaming')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(unknown.is_err());
+
+        let too_high = sqlx::query(
+            "INSERT INTO sdwan_rules (name, strategy, link_id, dscp) VALUES ('y', 'link', 1, 64)",
+        )
+        .execute(&pool)
+        .await;
+        assert!(too_high.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_older_rules_table_gets_the_application_and_dscp_columns() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "CREATE TABLE sdwan_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                position INTEGER NOT NULL DEFAULT 100,
+                protocol TEXT NOT NULL DEFAULT 'any',
+                strategy TEXT NOT NULL DEFAULT 'balance'
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO sdwan_rules (name) VALUES ('old')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        create_sdwan_tables(&pool).await.unwrap();
+        // running it again must be harmless
+        create_sdwan_tables(&pool).await.unwrap();
+
+        let columns: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('sdwan_rules') WHERE name IN ('app', 'dscp')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(columns, 2);
+
+        // the rule that was there before has no application and no mark
+        let (app, dscp): (Option<String>, Option<i64>) =
+            sqlx::query_as("SELECT app, dscp FROM sdwan_rules WHERE name = 'old'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((app, dscp), (None, None));
     }
 
     #[tokio::test]

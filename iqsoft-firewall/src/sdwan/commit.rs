@@ -615,9 +615,9 @@ async fn restore_database(pool: &SqlitePool, snapshot: &SdwanSnapshot) -> Result
             r#"
             INSERT INTO sdwan_rules (
                 id, name, enabled, position, src_cidr, dst_cidr, protocol,
-                dport_start, dport_end, strategy, link_id, on_link_down, comment
+                dport_start, dport_end, app, dscp, strategy, link_id, on_link_down, comment
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(id)
@@ -629,6 +629,8 @@ async fn restore_database(pool: &SqlitePool, snapshot: &SdwanSnapshot) -> Result
         .bind(&rule.protocol)
         .bind(rule.dport_start)
         .bind(rule.dport_end)
+        .bind(&rule.app)
+        .bind(rule.dscp)
         .bind(&rule.strategy)
         .bind(rule.link_id)
         .bind(&rule.on_link_down)
@@ -859,6 +861,8 @@ mod tests {
             protocol: "any".to_string(),
             dport_start: None,
             dport_end: None,
+            app: None,
+            dscp: None,
             strategy: if link_id.is_some() { "link" } else { "balance" }.to_string(),
             link_id,
             on_link_down: "fallback".to_string(),

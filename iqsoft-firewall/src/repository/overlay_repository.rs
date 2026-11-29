@@ -10,7 +10,7 @@ const TUNNEL_SELECT: &str = r#"
         COALESCE(s.ike_state, 'unknown') AS ike_state,
         COALESCE(s.child_state, 'unknown') AS child_state,
         COALESCE(s.routing_state, 'unknown') AS routing_state,
-        s.latency_ms, s.loss_pct, s.uptime_secs, s.bytes_in, s.bytes_out,
+        s.latency_ms, s.jitter_ms, s.loss_pct, s.uptime_secs, s.bytes_in, s.bytes_out,
         s.applied_cost, s.last_check, s.last_change, s.last_error
     FROM sdwan_tunnels t
     LEFT JOIN sdwan_tunnel_status s ON s.tunnel_id = t.id
@@ -18,8 +18,8 @@ const TUNNEL_SELECT: &str = r#"
 
 const STATUS_SELECT: &str = r#"
     SELECT
-        tunnel_id, state, ike_state, child_state, routing_state, latency_ms, loss_pct,
-        uptime_secs, bytes_in, bytes_out, applied_cost, consecutive_fail, consecutive_ok,
+        tunnel_id, state, ike_state, child_state, routing_state, latency_ms, jitter_ms,
+        loss_pct, uptime_secs, bytes_in, bytes_out, applied_cost, consecutive_fail, consecutive_ok,
         last_check, last_change, last_error
     FROM sdwan_tunnel_status
 "#;
@@ -72,6 +72,7 @@ impl OverlayRepository {
             child_state: row.get("child_state"),
             routing_state: row.get("routing_state"),
             latency_ms: row.get("latency_ms"),
+            jitter_ms: row.get("jitter_ms"),
             loss_pct: row.get("loss_pct"),
             uptime_secs: row.get("uptime_secs"),
             bytes_in: row.get("bytes_in"),
@@ -91,6 +92,7 @@ impl OverlayRepository {
             child_state: row.get("child_state"),
             routing_state: row.get("routing_state"),
             latency_ms: row.get("latency_ms"),
+            jitter_ms: row.get("jitter_ms"),
             loss_pct: row.get("loss_pct"),
             uptime_secs: row.get("uptime_secs"),
             bytes_in: row.get("bytes_in"),
@@ -370,16 +372,17 @@ impl OverlayRepository {
             r#"
             INSERT INTO sdwan_tunnel_status (
                 tunnel_id, state, ike_state, child_state, routing_state, latency_ms,
-                loss_pct, uptime_secs, bytes_in, bytes_out, applied_cost,
+                jitter_ms, loss_pct, uptime_secs, bytes_in, bytes_out, applied_cost,
                 consecutive_fail, consecutive_ok, last_check, last_change, last_error
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(tunnel_id) DO UPDATE SET
                 state = excluded.state,
                 ike_state = excluded.ike_state,
                 child_state = excluded.child_state,
                 routing_state = excluded.routing_state,
                 latency_ms = excluded.latency_ms,
+                jitter_ms = excluded.jitter_ms,
                 loss_pct = excluded.loss_pct,
                 uptime_secs = excluded.uptime_secs,
                 bytes_in = excluded.bytes_in,
@@ -398,6 +401,7 @@ impl OverlayRepository {
         .bind(&status.child_state)
         .bind(&status.routing_state)
         .bind(status.latency_ms)
+        .bind(status.jitter_ms)
         .bind(status.loss_pct)
         .bind(status.uptime_secs)
         .bind(status.bytes_in)
@@ -637,6 +641,7 @@ mod tests {
         status.ike_state = "established".to_string();
         status.child_state = "installed".to_string();
         status.latency_ms = Some(21.5);
+        status.jitter_ms = Some(2.5);
         OverlayRepository::save_status(&pool, &status).await.unwrap();
 
         let mut changed = tunnel("hq-renamed", link, "10.255.0.1/30");
@@ -653,6 +658,7 @@ mod tests {
         assert_eq!(got.state, "up");
         assert_eq!(got.ike_state, "established");
         assert_eq!(got.latency_ms, Some(21.5));
+        assert_eq!(got.jitter_ms, Some(2.5));
 
         changed.psk = Some("another-long-secret-1".to_string());
         OverlayRepository::update_tunnel(&pool, id, &changed).await.unwrap();
