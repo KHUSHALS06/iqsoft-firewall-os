@@ -119,8 +119,8 @@
       items.push({
         kind: 'warn',
         title: 'Changes are saved but not live yet.',
-        text: 'Press Commit to apply them.',
-        action: h('button', { class: 'btn sm primary', type: 'button', onClick: commit }, 'Commit now')
+        text: 'Press Commit at the top of the page to apply them.',
+        action: h('button', { class: 'btn sm primary', type: 'button', onClick: () => { if (window.SdwanBridge) window.SdwanBridge.commit(); } }, 'Commit now')
       });
     }
 
@@ -141,7 +141,7 @@
         });
       }
     } else {
-      items.push({ kind: '', title: 'Site tunnels are switched off.', text: 'Your tunnels are saved, but nothing connects until you turn them on and commit.' });
+      items.push({ kind: '', title: 'Site tunnels are switched off.', text: 'Your tunnels are saved, but nothing connects until you turn them on and press Commit.' });
     }
 
     items.forEach((item) => {
@@ -476,41 +476,6 @@
 
   /* ---------------- actions ---------------- */
 
-  async function commit() {
-    const ok = await confirmBox(
-      'Apply the saved tunnel configuration now? Connections to the other sites are rebuilt. If it cannot be applied, the previous setup is kept.',
-      { ok: 'Commit', title: 'Commit site tunnels' }
-    );
-    if (!ok) return;
-
-    try {
-      const result = await lock([$('btnTnCommit')], () => api('/api/overlay/commit', { method: 'POST' }));
-      toast(result && result.message ? result.message : 'Committed.', 'ok');
-      setDirty(false);
-    } catch (e) {
-      toast(failText(e), 'bad');
-    }
-
-    await refresh();
-  }
-
-  async function rollback() {
-    const ok = await confirmBox(
-      'Go back to the previous committed tunnel configuration? Connections to the other sites are rebuilt.',
-      { ok: 'Roll back', danger: true, title: 'Roll back site tunnels' }
-    );
-    if (!ok) return;
-
-    try {
-      const result = await lock([$('btnTnRollback')], () => api('/api/overlay/rollback', { method: 'POST' }));
-      toast(result && result.message ? result.message : 'Rolled back.', 'ok');
-    } catch (e) {
-      toast(failText(e), 'bad');
-    }
-
-    await Promise.all([refresh(), loadSettings().catch(() => {})]);
-  }
-
   async function probeNow() {
     try {
       const r = await lock([$('btnTnProbe')], () => api('/api/overlay/probe', { method: 'POST' }));
@@ -559,9 +524,16 @@
   $('btnAddTunnel').addEventListener('click', () => tunnelDialog(null));
   $('btnSaveSite').addEventListener('click', saveSettings);
   $('tnEnabled').addEventListener('change', switchOnOff);
-  $('btnTnCommit').addEventListener('click', commit);
-  $('btnTnRollback').addEventListener('click', rollback);
   $('btnTnProbe').addEventListener('click', probeNow);
+
+  /* The Commit / Roll back bar at the top of the page lives in sdwan.js and reports back here. */
+  document.addEventListener('sdwan:done', (ev) => {
+    const d = ev.detail || {};
+    if (d.scope !== 'tunnels') return;
+    if (d.action === 'commit' && d.ok) setDirty(false);
+    refresh();
+    if (d.action === 'rollback') loadSettings().catch(() => {});
+  });
 
   loadSettings().catch(() => {});
   every(refresh, POLL_MS);

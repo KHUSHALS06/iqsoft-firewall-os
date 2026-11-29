@@ -14,7 +14,6 @@
 
 <div id="page" hidden>
 
-  <div id="pending"></div>
   <div id="notice"></div>
 
   <section class="stats">
@@ -85,7 +84,7 @@
   <section class="tab-panel" data-panel="settings" hidden>
     <form id="settingsForm" class="card" novalidate>
       <div class="card-h"><h3><svg class="ic h-ic" aria-hidden="true"><use href="#i-gear"/></svg>Antivirus settings</h3></div>
-      <p class="card-sub">The scanner picks up saved changes within a few seconds. Turning antivirus on or off, or changing the port, also needs <b>Apply</b> so the firewall redirects web traffic to the scanner.</p>
+      <p class="card-sub">The scanner picks up saved changes within a few seconds. Turning antivirus on or off, or changing the port, also needs <b>Commit</b> so the firewall redirects web traffic to the scanner.</p>
 
       <div class="switch-row">
         <label class="switch"><input id="sEnabled" type="checkbox"><span class="slider"></span></label>
@@ -144,7 +143,7 @@
         <label class="fld">
           <span>Scanner port</span>
           <input id="sPort" class="in" type="number" min="1024" max="65535" step="1">
-          <small>Local port of the scanning proxy (1024 to 65535). Press Apply after changing it.</small>
+          <small>Local port of the scanning proxy (1024 to 65535). Press Commit after changing it.</small>
         </label>
 
         <label class="fld">
@@ -176,8 +175,7 @@
       <div class="card-foot">
         <span id="settingsState" class="muted"></span>
         <div class="btn-row">
-          <button id="btnSaveSettings" class="btn" type="submit">Save</button>
-          <button id="btnSaveApply" class="btn primary" type="button">Save and apply</button>
+          <button id="btnSaveSettings" class="btn primary" type="submit">Save</button>
         </div>
       </div>
     </form>

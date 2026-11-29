@@ -8,7 +8,20 @@
     active: 'dnsfilter',
     title: 'DNS Filter',
     subtitle: 'Block unwanted domains at the DNS level',
-    content: $('page')
+    content: $('page'),
+    changes: {
+      permission: 'dnsfilter.edit',
+      commitText: 'This puts the saved DNS filter settings into effect by replacing the active firewall ruleset. With a safety timer, the firewall returns to the previous rules by itself unless you confirm that you can still reach it.',
+      rollbackText: 'Go back to the previous firewall ruleset? DNS filter settings saved since then stay saved.',
+      steps: [{
+        name: 'DNS filter',
+        commit: '/api/commit',
+        rollback: '/api/rollback',
+        preview: '/api/generate',
+        previewText: (res) => (res && res.config) || '',
+        safe: true
+      }]
+    }
   });
   if (!frame) return;
 

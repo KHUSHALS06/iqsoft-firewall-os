@@ -8,7 +8,20 @@
     active: 'sni',
     title: 'App Control',
     subtitle: 'Block applications and sites by the name in the connection',
-    content: $('page')
+    content: $('page'),
+    changes: {
+      permission: 'appcontrol.edit',
+      commitText: 'This puts the saved App Control settings into effect by replacing the active firewall ruleset. With a safety timer, the firewall returns to the previous rules by itself unless you confirm that you can still reach it.',
+      rollbackText: 'Go back to the previous firewall ruleset? App Control settings saved since then stay saved.',
+      steps: [{
+        name: 'App Control',
+        commit: '/api/commit',
+        rollback: '/api/rollback',
+        preview: '/api/generate',
+        previewText: (res) => (res && res.config) || '',
+        safe: true
+      }]
+    }
   });
   if (!frame) return;
 

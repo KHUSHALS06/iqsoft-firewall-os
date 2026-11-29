@@ -9,7 +9,20 @@
     active: 'threat',
     title: 'Threat Intelligence',
     subtitle: 'Block traffic from and to known-bad addresses',
-    content: $('page')
+    content: $('page'),
+    changes: {
+      permission: 'threat.edit',
+      commitText: 'This puts the saved blocklists into effect by replacing the active firewall ruleset. With a safety timer, the firewall returns to the previous rules by itself unless you confirm that you can still reach it.',
+      rollbackText: 'Go back to the previous firewall ruleset? Blocklists saved since then stay saved.',
+      steps: [{
+        name: 'Threat intelligence',
+        commit: '/api/commit',
+        rollback: '/api/rollback',
+        preview: '/api/generate',
+        previewText: (res) => (res && res.config) || '',
+        safe: true
+      }]
+    }
   });
   if (!frame) return;
 
@@ -537,15 +550,6 @@
     load();
   }
 
-  async function applyNow() {
-    try {
-      await busy($('btnApplyNow'), () => api('/api/threatfeeds/apply', { method: 'POST' }));
-      toast('Blocklists loaded into the firewall.', 'ok');
-    } catch (e) {
-      toast('Blocklists could not be put into effect: ' + apiMessage(e), 'bad', 12000);
-    }
-  }
-
   async function reload() {
     try {
       await loadFeeds();
@@ -559,7 +563,6 @@
   $('search').addEventListener('input', (ev) => { state.search = ev.target.value.trim().toLowerCase(); renderFeeds(); });
   $('btnAdd').addEventListener('click', () => openFeedForm(null));
   $('btnPresets').addEventListener('click', openPresets);
-  $('btnApplyNow').addEventListener('click', applyNow);
   btnRefresh.addEventListener('click', () => busy(btnRefresh, reload));
 
   reload();

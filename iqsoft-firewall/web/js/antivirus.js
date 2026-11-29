@@ -11,7 +11,21 @@
     active: 'antivirus',
     title: 'Antivirus',
     subtitle: 'Checks downloads for viruses and malware',
-    content: $('page')
+    content: $('page'),
+    changes: {
+      permission: 'antivirus.edit',
+      commitText: 'This puts the saved antivirus settings into effect by replacing the active firewall ruleset. With a safety timer, the firewall returns to the previous rules by itself unless you confirm that you can still reach it.',
+      rollbackText: 'Go back to the previous firewall ruleset? Antivirus settings saved since then stay saved.',
+      onDone: () => refreshStatus().catch(() => {}),
+      steps: [{
+        name: 'Antivirus',
+        commit: '/api/commit',
+        rollback: '/api/rollback',
+        preview: '/api/generate',
+        previewText: (res) => (res && res.config) || '',
+        safe: true
+      }]
+    }
   });
   if (!frame) return;
 
@@ -21,17 +35,12 @@
     loadedJson: '',
     tab: 'overview',
     evOffset: 0,
-    evHasNext: false,
-    wasPending: false,
-    pendingBox: null,
-    pendingCounter: null
+    evHasNext: false
   };
 
-  const btnApply = h('button', { class: 'btn primary', type: 'button', title: 'Put the saved settings into effect on the firewall' },
-    icon('i-play'), 'Apply');
   const btnRefresh = h('button', { class: 'icon-square', type: 'button', 'aria-label': 'Refresh now', title: 'Refresh now' },
     icon('i-refresh'));
-  frame.tools.append(btnApply, btnRefresh);
+  frame.tools.append(btnRefresh);
 
   async function lock(buttons, work) {
     const list = buttons.filter(Boolean);
@@ -108,9 +117,9 @@
     const items = [];
 
     if (!st.enabled && st.redirect_active) {
-      items.push(['warn', 'Antivirus is off but web traffic still goes to the scanner', 'Press Apply to update the firewall.']);
+      items.push(['warn', 'Antivirus is off but web traffic still goes to the scanner', 'Press Commit to update the firewall.']);
     } else if (!st.enabled) {
-      items.push(['', 'Antivirus is switched off', 'Turn it on in Settings, then press Apply.']);
+      items.push(['', 'Antivirus is switched off', 'Turn it on in Settings, save, then press Commit.']);
     }
 
     if (st.enabled) {
@@ -278,130 +287,8 @@
     await refreshStatus().catch(() => {});
 
     return {
-      needsApply: !before || before.enabled !== form.enabled || before.proxy_port !== form.proxy_port
+      needsCommit: !before || before.enabled !== form.enabled || before.proxy_port !== form.proxy_port
     };
-  }
-
-  function timerSelect() {
-    return h('select', { class: 'in' },
-      [[60, '60 seconds (recommended)'], [30, '30 seconds'], [120, '2 minutes'], [300, '5 minutes'], [0, 'Off – keep permanently']]
-        .map(([v, t]) => h('option', { value: v, text: t })));
-  }
-
-  function openApply() {
-    const timer = timerSelect();
-
-    const body = h('div', null,
-      h('p', { class: 'card-sub', text: 'This puts your saved settings into effect. If you choose an automatic undo time, the previous settings return by themselves unless you confirm that everything still works.' }),
-      h('label', { class: 'fld' },
-        h('span', { text: 'Automatic undo' }),
-        h('span', { class: 'select-wrap' }, timer),
-        h('small', { text: 'Recommended when you are managing this device remotely.' })));
-
-    const cancel = h('button', { class: 'btn', type: 'button' }, 'Cancel');
-    const go = h('button', { class: 'btn primary', type: 'button' }, icon('i-play'), 'Activate now');
-
-    const modal = openModal({ title: 'Activate changes', body, footer: [cancel, go] });
-
-    cancel.addEventListener('click', modal.close);
-    go.addEventListener('click', async () => {
-      modal.setError('');
-      const seconds = Number(timer.value);
-
-      try {
-        const res = await busy(go, () => api('/api/commit' + (seconds > 0 ? '?confirm_within=' + seconds : ''), { method: 'POST' }));
-        modal.close();
-        toast((res && res.message) || 'Firewall configuration applied.', 'ok');
-      } catch (e) {
-        modal.setError(errorText(e));
-        return;
-      }
-
-      await Promise.allSettled([refreshPending(), refreshStatus()]);
-    });
-  }
-
-  async function applyNow() {
-    if (isDirty()) {
-      const go = await confirmBox(
-        'Some settings on the Settings tab are not saved. Apply only uses what is already saved.\n\nContinue anyway?',
-        { ok: 'Continue', title: 'Unsaved changes' }
-      );
-      if (!go) return;
-    }
-
-    openApply();
-  }
-
-  async function confirmPending(button) {
-    try {
-      const res = await busy(button, () => api('/api/commit/confirm', { method: 'POST' }));
-      toast((res && res.message) || 'Change confirmed.', 'ok');
-    } catch (e) {
-      toast(errorText(e), 'bad');
-    }
-
-    await refreshPending();
-  }
-
-  async function rollbackPending() {
-    const ok = await confirmBox('Go back to the previous firewall ruleset?',
-      { ok: 'Roll back', danger: true, title: 'Roll back' });
-    if (!ok) return;
-
-    try {
-      const res = await api('/api/rollback', { method: 'POST' });
-      toast((res && res.message) || 'Rolled back to the previous rules.', 'ok');
-    } catch (e) {
-      toast(errorText(e), 'bad');
-    }
-
-    await Promise.allSettled([refreshPending(), refreshStatus()]);
-  }
-
-  function renderPending(status) {
-    const box = $('pending');
-
-    if (!status || !status.pending) {
-      if (state.pendingBox) {
-        clear(box);
-        state.pendingBox = null;
-        state.pendingCounter = null;
-      }
-
-      if (state.wasPending) {
-        toast('The confirmation time ran out or the change was rolled back. The firewall is using the previous rules.', 'info', 9000);
-      }
-
-      state.wasPending = false;
-      return;
-    }
-
-    state.wasPending = true;
-
-    if (!state.pendingBox) {
-      state.pendingCounter = h('b', { text: '' });
-
-      const keep = h('button', { class: 'btn primary sm', type: 'button' }, icon('i-check'), 'Keep these rules');
-      const undo = h('button', { class: 'btn danger sm', type: 'button' }, icon('i-undo'), 'Roll back now');
-      keep.addEventListener('click', () => confirmPending(keep));
-      undo.addEventListener('click', rollbackPending);
-
-      state.pendingBox = h('div', { class: 'notice warn' },
-        icon('i-alert'),
-        h('div', null,
-          h('b', { text: 'New firewall rules are waiting for your confirmation.' }), ' ',
-          'If you can still use the firewall, keep them. Otherwise they are rolled back automatically in ', state.pendingCounter, '.',
-          h('div', { class: 'btn-row' }, keep, undo)));
-
-      clear(box).append(state.pendingBox);
-    }
-
-    state.pendingCounter.textContent = Number(status.seconds_left) + ' s';
-  }
-
-  async function refreshPending() {
-    renderPending(await api('/api/commit/status'));
   }
 
   const KIND_TEXT = {
@@ -550,7 +437,7 @@
 
   async function refresh() {
     try {
-      await Promise.all([refreshStatus(), refreshSummary(), loadRecent(), refreshPending()]);
+      await Promise.all([refreshStatus(), refreshSummary(), loadRecent()]);
 
       const dialogOpen = !!document.querySelector('.modal-back');
       if (state.tab === 'events' && state.evOffset === 0 && !dialogOpen) await loadEvents();
@@ -579,17 +466,10 @@
     ev.preventDefault();
     const result = await lock([$('btnSaveSettings')], saveSettings);
     if (!result) return;
-    toast(result.needsApply
-      ? 'Settings saved. Press Apply so the firewall redirects web traffic to the scanner.'
+    toast(result.needsCommit
+      ? 'Settings saved. Press Commit so the firewall redirects web traffic to the scanner.'
       : 'Settings saved. The scanner uses them within a few seconds.', 'ok');
   });
-
-  $('btnSaveApply').addEventListener('click', async () => {
-    const result = await lock([$('btnSaveApply')], saveSettings);
-    if (result) openApply();
-  });
-
-  btnApply.addEventListener('click', applyNow);
 
   btnRefresh.addEventListener('click', async () => {
     btnRefresh.classList.add('spin');

@@ -4,11 +4,67 @@
   const { h, icon, clear, toast, openModal, confirmBox, busy, every, tabs, live, errorText, fmtTime } = Shell;
   const $ = (id) => document.getElementById(id);
 
+  /* What Commit, Roll back and Preview do on each tab. Address objects and groups, and the WAN/LAN
+     choice, are used by the firewall rules, so those tabs also commit the firewall rules when the
+     role may do so. */
+  function tabSteps(tab) {
+    const fw = {
+      name: 'Firewall rules',
+      commit: '/api/commit',
+      rollback: '/api/rollback',
+      preview: '/api/generate',
+      previewText: (res) => (res && res.config) || '',
+      safe: true
+    };
+    const withFw = Shell.can('firewall.edit') ? [fw] : [];
+
+    if (tab === 'interfaces') {
+      return {
+        commitText: 'This puts the saved port settings into effect, then the firewall rules that use your WAN and LAN choice. A wrong port setting can cut off access to this firewall, so keep the safety timer on.',
+        rollbackText: 'Go back to the previous port settings and firewall rules? Settings saved since then stay saved.',
+        steps: [{ name: 'Port settings', commit: '/api/interfaces/commit', rollback: '/api/interfaces/rollback', preview: '/api/interfaces/generate' }].concat(withFw)
+      };
+    }
+    if (tab === 'dhcp') {
+      return {
+        commitText: 'This puts the saved DHCP server settings into effect.',
+        rollbackText: 'Go back to the previously applied DHCP settings?',
+        steps: [{ name: 'DHCP server', commit: '/api/dhcp/commit', rollback: '/api/dhcp/rollback', preview: '/api/dhcp/generate' }]
+      };
+    }
+    if (tab === 'dns') {
+      return {
+        commitText: 'This puts the saved DNS server settings and records into effect.',
+        rollbackText: 'Go back to the previously applied DNS settings?',
+        steps: [{ name: 'DNS server', commit: '/api/dns/commit', rollback: '/api/dns/rollback', preview: '/api/dns/generate' }]
+      };
+    }
+    if (tab === 'routes') {
+      return {
+        commitText: 'This puts the saved static routes into effect. A wrong route can cut off access to this firewall.',
+        rollbackText: 'Go back to the previously applied routes?',
+        steps: [{ name: 'Static routes', commit: '/api/routes/commit', rollback: '/api/routes/rollback', preview: '/api/routes/generate' }]
+      };
+    }
+    return {
+      commitText: 'Address objects and groups are used by firewall rules. This puts the saved ones into effect by replacing the active firewall ruleset.',
+      rollbackText: 'Go back to the previous firewall ruleset?',
+      steps: withFw
+    };
+  }
+
   const frame = Shell.mount({
     active: 'network',
     title: 'Network',
     subtitle: 'Interfaces, DHCP, DNS, routing and address objects',
-    content: $('page')
+    content: $('page'),
+    changes: {
+      permission: 'network.edit',
+      onDone: async () => { await loadPending().catch(() => {}); await loadPorts().catch(() => {}); },
+      steps: tabSteps('interfaces').steps,
+      commitText: tabSteps('interfaces').commitText,
+      rollbackText: tabSteps('interfaces').rollbackText
+    }
   });
   if (!frame) return;
 
@@ -157,50 +213,6 @@
     h('button', { class: 'btn sm', type: 'button', onClick: onEdit }, icon('i-edit'), 'Edit'),
     h('button', { class: 'btn sm danger', type: 'button', onClick: onDelete }, icon('i-trash'), 'Delete'));
 
-  /* Preview / Apply / Roll back bar for DHCP, DNS and routes */
-  function applyBar(base, what) {
-    const prev = h('button', { class: 'btn sm', type: 'button' }, icon('i-file'), 'Preview');
-    const apply = h('button', { class: 'btn primary sm', type: 'button' }, icon('i-play'), 'Apply');
-    const undo = h('button', { class: 'btn danger sm', type: 'button' }, icon('i-undo'), 'Roll back');
-
-    prev.addEventListener('click', () => busy(prev, async () => {
-      try {
-        const d = await api(base + '/generate');
-        const text = typeof d === 'string' ? d : (d && (d.config || d.script || d.rules)) || JSON.stringify(d, null, 2);
-        const close = h('button', { class: 'btn', type: 'button' }, 'Close');
-        const m = openModal({ title: 'Preview of generated ' + what, body: h('pre', { class: 'mono', text }), footer: [close], wide: true });
-        close.addEventListener('click', m.close);
-      } catch (e) { toast(apiMessage(e), 'bad'); }
-    }));
-
-    apply.addEventListener('click', async () => {
-      const ok = await confirmBox('Put the saved ' + what + ' into effect now? A wrong setting can cut off access to this firewall.', { ok: 'Apply', title: 'Apply ' + what });
-      if (!ok) return;
-      try {
-        const r = await busy(apply, () => api(base + '/commit', { method: 'POST' }));
-        toast((r && r.message) || 'Applied.', 'ok', 9000);
-        if (r && r.confirm_seconds) showConfirm(r.confirm_seconds);
-        if (base === '/api/interfaces') loadPorts().catch(() => {});
-      } catch (e) { toast(apiMessage(e), 'bad'); }
-    });
-
-    undo.addEventListener('click', async () => {
-      const ok = await confirmBox('Go back to the previously applied ' + what + '?', { ok: 'Roll back', danger: true, title: 'Roll back' });
-      if (!ok) return;
-      try {
-        const r = await busy(undo, () => api(base + '/rollback', { method: 'POST' }));
-        toast((r && r.message) || 'Rolled back.', 'ok', 9000);
-        hideConfirm();
-        await reloadAll();
-      } catch (e) { toast(apiMessage(e), 'bad'); }
-    });
-
-    return h('div', { class: 'notice' }, icon('i-alert'),
-      h('div', null,
-        h('b', { text: 'Saved changes are not live until you apply them.' }), ' Use Preview to see what will be applied.',
-        h('div', { class: 'btn-row' }, prev, apply, undo)));
-  }
-
   function ifOptions(current, blank) {
     const names = state.ifaces.map((i) => i.name).filter((n) => n !== 'lo');
     if (current && !names.includes(current)) names.unshift(current);
@@ -273,7 +285,7 @@
       if (!lan) return { error: 'Choose the LAN interface.', field: 'lan_interface' };
       if (wan === lan) return { error: 'WAN and LAN must be different interfaces.', field: 'lan_interface' };
       return { payload: { wan_interface: wan, lan_interface: lan, nat_enabled: kit.c.nat_enabled.checked, ip_forward_enabled: kit.c.ip_forward_enabled.checked } };
-    }, '/api/network', 'Saved. It is used the next time you apply the firewall rules.');
+    }, '/api/network', 'Saved. Press Commit to put it into effect.');
   }
 
   /* ---------------- port settings (IP address, gateway, DNS, MTU) ---------------- */
@@ -418,7 +430,7 @@
     if (!ok) return;
     try {
       await api('/api/interfaces/' + encodeURIComponent(r.name), { method: 'DELETE' });
-      toast('Saved settings removed. Press Apply to update the system.', 'ok');
+      toast('Saved settings removed. Press Commit to update the system.', 'ok');
       await loadPorts();
     } catch (e) { toast(apiMessage(e), 'bad'); }
   }
@@ -472,7 +484,7 @@
           enabled: c.enabled.checked, comment: kit.text('comment')
         } };
       },
-      done: 'Saved. Press Apply on this tab to put it into effect.',
+      done: 'Saved. Press Commit to put it into effect.',
       reload: loadPorts
     });
   }
@@ -517,7 +529,7 @@
         range_start: c.range_start.value.trim(), range_end: c.range_end.value.trim(),
         gateway: kit.text('gateway'), dns_servers: dns, lease_time_seconds: lease, domain: kit.text('domain')
       } };
-    }, '/api/dhcp/config', 'DHCP settings saved. Press Apply to make them live.');
+    }, '/api/dhcp/config', 'DHCP settings saved. Press Commit to make them live.');
   }
 
   function renderReservations() {
@@ -529,7 +541,7 @@
         h('td', { class: 'mono nowrap', text: r.mac }),
         h('td', { class: 'mono nowrap', text: r.ip }),
         h('td', { text: r.hostname || '–' }),
-        actions(() => openReservation(r), () => removeItem('/api/dhcp/reservations', { id: r.id, name: r.mac }, 'reservation', loadReservations, 'It stays active until you press Apply.'))));
+        actions(() => openReservation(r), () => removeItem('/api/dhcp/reservations', { id: r.id, name: r.mac }, 'reservation', loadReservations, 'It stays active until you press Commit.'))));
     });
   }
 
@@ -574,7 +586,7 @@
         if (existing) p.id = existing.id;
         return { payload: p };
       },
-      done: 'Saved. Press Apply on this tab to make it live.', reload: loadReservations
+      done: 'Saved. Press Commit to make it live.', reload: loadReservations
     });
   }
 
@@ -605,7 +617,7 @@
         enabled: kit.c.enabled.checked, listen_interfaces: ifs, upstream_servers: up,
         local_domain: kit.text('local_domain'), use_dhcp_hostnames: kit.c.use_dhcp_hostnames.checked
       } };
-    }, '/api/dns/config', 'DNS settings saved. Press Apply to make them live.');
+    }, '/api/dns/config', 'DNS settings saved. Press Commit to make them live.');
   }
 
   function renderRecords() {
@@ -616,7 +628,7 @@
       body.append(h('tr', null,
         h('td', null, h('b', { text: r.hostname })),
         h('td', { class: 'mono nowrap', text: r.ip }),
-        actions(() => openRecord(r), () => removeItem('/api/dns/records', { id: r.id, name: r.hostname }, 'record', loadRecords, 'It stays active until you press Apply.'))));
+        actions(() => openRecord(r), () => removeItem('/api/dns/records', { id: r.id, name: r.hostname }, 'record', loadRecords, 'It stays active until you press Commit.'))));
     });
   }
 
@@ -642,7 +654,7 @@
         if (existing) p.id = existing.id;
         return { payload: p };
       },
-      done: 'Saved. Press Apply on this tab to make it live.', reload: loadRecords
+      done: 'Saved. Press Commit to make it live.', reload: loadRecords
     });
   }
 
@@ -659,8 +671,8 @@
         h('td', { class: 'mono nowrap', text: r.gateway || '–' }),
         h('td', { text: r.interface_name || '–' }),
         h('td', { class: 'mono', text: String(r.metric) }),
-        h('td', null, enableSwitch(r, (box) => toggleItem('/api/routes', r, box, loadRoutes, 'Press Apply to put it into effect.'))),
-        actions(() => openRoute(r), () => removeItem('/api/routes', r, 'route', loadRoutes, 'It stays active until you press Apply.'))));
+        h('td', null, enableSwitch(r, (box) => toggleItem('/api/routes', r, box, loadRoutes, 'Press Commit to put it into effect.'))),
+        actions(() => openRoute(r), () => removeItem('/api/routes', r, 'route', loadRoutes, 'It stays active until you press Commit.'))));
     });
   }
 
@@ -696,7 +708,7 @@
         if (existing) p.id = existing.id;
         return { payload: p };
       },
-      done: 'Saved. Press Apply to put the route into effect.', reload: loadRoutes
+      done: 'Saved. Press Commit to put the route into effect.', reload: loadRoutes
     });
   }
 
@@ -793,11 +805,6 @@
 
   /* ---------------- wiring ---------------- */
 
-  $('ifApply').append(applyBar('/api/interfaces', 'port settings'));
-  $('dhcpApply').append(applyBar('/api/dhcp', 'DHCP settings'));
-  $('dnsApply').append(applyBar('/api/dns', 'DNS settings'));
-  $('routeApply').append(applyBar('/api/routes', 'routes'));
-
   $('btnAddRsv').addEventListener('click', () => openReservation(null));
   $('btnAddRec').addEventListener('click', () => openRecord(null));
   $('btnAddRoute').addEventListener('click', () => openRoute(null));
@@ -815,7 +822,7 @@
     ]);
   }
 
-  tabs($('page'), 'network');
+  tabs($('page'), 'network', (name) => frame.changes.setSteps(tabSteps(name)));
   btnRefresh.addEventListener('click', () => busy(btnRefresh, reloadAll));
 
   reloadAll();

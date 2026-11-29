@@ -26,10 +26,9 @@
   <!-- INTERFACES -->
   <section class="tab-panel" data-panel="interfaces">
     <div id="ifConfirm"></div>
-    <div id="ifApply"></div>
     <div class="card">
       <div class="card-h"><h3><svg class="ic h-ic" aria-hidden="true"><use href="#i-gear"/></svg>Port settings</h3></div>
-      <p class="card-sub">Set the IP address, gateway, DNS servers and MTU of each port, or let a port get its address by DHCP. Saving stores the settings; press <b>Apply</b> to make them live. They are kept after a reboot.</p>
+      <p class="card-sub">Set the IP address, gateway, DNS servers and MTU of each port, or let a port get its address by DHCP. Saving stores the settings; press <b>Commit</b> at the top of the page to make them live. They are kept after a reboot.</p>
       <div class="tbl-wrap">
         <table class="dtable">
           <thead><tr><th>Port</th><th>State</th><th>Current address</th><th>Saved setting</th><th></th></tr></thead>
@@ -39,7 +38,7 @@
     </div>
     <div class="card">
       <div class="card-h"><h3><svg class="ic h-ic" aria-hidden="true"><use href="#i-network"/></svg>WAN / LAN assignment</h3></div>
-      <p class="card-sub">Choose which interface faces the internet and which faces your internal network. The firewall uses these when you apply firewall rules.</p>
+      <p class="card-sub">Choose which interface faces the internet and which faces your internal network. The firewall uses these when you press Commit.</p>
       <div id="ifForm"></div>
     </div>
     <div class="card">
@@ -55,10 +54,9 @@
 
   <!-- DHCP -->
   <section class="tab-panel" data-panel="dhcp" hidden>
-    <div id="dhcpApply"></div>
     <div class="card">
       <div class="card-h"><h3><svg class="ic h-ic" aria-hidden="true"><use href="#i-network"/></svg>DHCP server</h3></div>
-      <p class="card-sub">Hand out addresses to devices on one interface. Saving stores the settings; press <b>Apply</b> to make them live.</p>
+      <p class="card-sub">Hand out addresses to devices on one interface. Saving stores the settings; press <b>Commit</b> at the top of the page to make them live.</p>
       <div id="dhcpForm"></div>
     </div>
     <div class="card">
@@ -87,10 +85,9 @@
 
   <!-- DNS -->
   <section class="tab-panel" data-panel="dns" hidden>
-    <div id="dnsApply"></div>
     <div class="card">
       <div class="card-h"><h3><svg class="ic h-ic" aria-hidden="true"><use href="#i-globe"/></svg>DNS server</h3></div>
-      <p class="card-sub">A local DNS forwarder for your network. Saving stores the settings; press <b>Apply</b> to make them live.</p>
+      <p class="card-sub">A local DNS forwarder for your network. Saving stores the settings; press <b>Commit</b> at the top of the page to make them live.</p>
       <div id="dnsForm"></div>
     </div>
     <div class="card">
@@ -110,7 +107,6 @@
 
   <!-- ROUTES -->
   <section class="tab-panel" data-panel="routes" hidden>
-    <div id="routeApply"></div>
     <div class="card">
       <div class="card-h"><h3><svg class="ic h-ic" aria-hidden="true"><use href="#i-route"/></svg>Static routes</h3></div>
       <p class="card-sub">Send traffic for a network through a specific gateway or interface. A route needs a gateway, an interface, or both.</p>

@@ -55,7 +55,6 @@
     <button class="tab" type="button" data-tab="links" role="tab">WAN links <span id="tabCountLinks" class="count">0</span></button>
     <button class="tab" type="button" data-tab="rules" role="tab">Traffic rules <span id="tabCountRules" class="count">0</span></button>
     <button class="tab" type="button" data-tab="tunnels" role="tab">Site tunnels <span id="tabCountTunnels" class="count">0</span></button>
-    <button class="tab" type="button" data-tab="preview" role="tab">Preview</button>
   </div>
 
   <!-- ============ OVERVIEW ============ -->
@@ -73,11 +72,9 @@
       </div>
 
       <div class="card-foot">
-        <span class="muted">Changes to links, rules and this switch are only saved until you press <b>Commit</b>.</span>
+        <span class="muted">Changes to links, rules and this switch are only saved until you press <b>Commit</b> at the top of the page.</span>
         <div class="btn-row">
           <button id="btnProbe" class="btn" type="button"><svg class="ic" aria-hidden="true"><use href="#i-pulse"/></svg>Test links now</button>
-          <button id="btnRollback" class="btn" type="button"><svg class="ic" aria-hidden="true"><use href="#i-undo"/></svg>Roll back</button>
-          <button id="btnCommit" class="btn primary" type="button"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg>Commit</button>
         </div>
       </div>
     </div>
@@ -239,8 +236,6 @@
         <span class="muted">Encrypted tunnels to your other sites. Use one tunnel per internet connection so traffic can switch over when one fails.</span>
         <span class="grow"></span>
         <button id="btnTnProbe" class="btn" type="button"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>Check now</button>
-        <button id="btnTnRollback" class="btn" type="button">Roll back</button>
-        <button id="btnTnCommit" class="btn" type="button">Commit</button>
         <button id="btnAddTunnel" class="btn primary" type="button"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg>Add tunnel</button>
       </div>
 
@@ -263,27 +258,6 @@
           <tbody id="tunnelBody"></tbody>
         </table>
       </div>
-    </div>
-  </section>
-
-  <!-- ============ PREVIEW ============ -->
-  <section class="tab-panel" data-panel="preview" hidden>
-    <div class="notice">
-      <svg class="ic" aria-hidden="true"><use href="#i-info"/></svg>
-      <div>This is exactly what <b>Commit</b> would put into effect, built from your saved links and rules. Nothing here is live yet.</div>
-    </div>
-
-    <div class="card">
-      <div class="card-h">
-        <h3><svg class="ic h-ic" aria-hidden="true"><use href="#i-shield"/></svg>Packet marking</h3>
-        <button id="btnPvRefresh" class="btn sm" type="button"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button>
-      </div>
-      <pre id="pvMarking" class="code">Loading…</pre>
-    </div>
-
-    <div class="card">
-      <div class="card-h"><h3><svg class="ic h-ic" aria-hidden="true"><use href="#i-route"/></svg>Routing</h3></div>
-      <pre id="pvRouting" class="code">Loading…</pre>
     </div>
   </section>
 

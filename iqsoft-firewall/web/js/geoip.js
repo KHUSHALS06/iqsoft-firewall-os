@@ -8,7 +8,20 @@
     active: 'geoip',
     title: 'GeoIP Blocking',
     subtitle: 'Block traffic to and from whole countries',
-    content: $('page')
+    content: $('page'),
+    changes: {
+      permission: 'geoip.edit',
+      commitText: 'This puts the saved country policies into effect by replacing the active firewall ruleset. A country only blocks traffic once its address list is loaded. With a safety timer, the firewall returns to the previous rules by itself unless you confirm that you can still reach it.',
+      rollbackText: 'Go back to the previous firewall ruleset? GeoIP policies saved since then stay saved.',
+      steps: [{
+        name: 'GeoIP blocking',
+        commit: '/api/commit',
+        rollback: '/api/rollback',
+        preview: '/api/generate',
+        previewText: (res) => (res && res.config) || '',
+        safe: true
+      }]
+    }
   });
   if (!frame) return;
 
@@ -97,7 +110,7 @@
         method: 'PUT',
         body: { country_code: p.country_code, direction: p.direction, enabled: box.checked, comment: p.comment || null }
       });
-      toast(code(p.country_code) + (box.checked ? ' policy turned on.' : ' policy turned off.') + ' Apply the firewall rules to use it.', 'ok');
+      toast(code(p.country_code) + (box.checked ? ' policy turned on.' : ' policy turned off.') + ' Press Commit to use it.', 'ok');
       await loadPolicies();
     } catch (e) {
       box.checked = !box.checked;
@@ -112,7 +125,7 @@
     if (!ok) return;
     try {
       await api('/api/geoip/policies/' + encodeURIComponent(p.id), { method: 'DELETE' });
-      toast('Policy removed. Apply the firewall rules to use the change.', 'ok');
+      toast('Policy removed. Press Commit to use the change.', 'ok');
       await loadPolicies();
     } catch (e) {
       toast(errorText(e), 'bad');
@@ -132,7 +145,7 @@
       }));
       $('pCode').value = '';
       $('pComment').value = '';
-      toast('Policy added. Apply the firewall rules to use it.', 'ok');
+      toast('Policy added. Press Commit to use it.', 'ok');
       await loadPolicies();
       $('polHint').textContent = hasList(cc) ? '' : 'No address list for ' + cc + ' yet. Load one in the Country lists tab.';
     } catch (e) {
@@ -216,7 +229,7 @@
       $('setState').textContent = num(r.ipv4_imported) + ' IPv4 and ' + num(r.ipv6_imported) + ' IPv6 ranges loaded, ' + num(r.skipped) + ' skipped.';
       $('dData').value = '';
       $('dFile').value = '';
-      toast('List for ' + cc + ' loaded. Apply the firewall rules to use it.', 'ok');
+      toast('List for ' + cc + ' loaded. Press Commit to use it.', 'ok');
       await loadSets();
     } catch (e) {
       setError('setError', errorText(e));

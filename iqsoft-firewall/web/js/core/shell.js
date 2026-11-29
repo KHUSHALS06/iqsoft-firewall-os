@@ -487,10 +487,12 @@
       derive();
     }
 
-    async function afterChange() {
+    /* info = { action: 'commit' | 'rollback', ok: true | false }, so a page can, for example,
+       clear its "saved but not live" marker only when the commit really worked. */
+    async function afterChange(info) {
       try { await refreshPending(); } catch (_) {}
       if (cur.onDone) {
-        try { await cur.onDone(); } catch (_) {}
+        try { await cur.onDone(info || {}); } catch (_) {}
       }
     }
 
@@ -543,7 +545,7 @@
           let message = (failed && steps.length > 1 ? failed.name + ': ' : '') + apiMessage(e);
           if (done.length) message += ' Already committed: ' + done.join(', ') + '.';
           modal.setError(message);
-          await afterChange();
+          await afterChange({ action: 'commit', ok: false });
           return;
         }
 
@@ -551,7 +553,7 @@
 
         const single = steps.length === 1 && last && last.message;
         toast(single ? last.message : 'Committed: ' + done.join(', ') + '.', 'ok');
-        await afterChange();
+        await afterChange({ action: 'commit', ok: true });
       });
     }
 
@@ -571,6 +573,7 @@
 
       flags.confirming = true;
       const done = [];
+      let allOk = false;
 
       try {
         await busy(btnRollback, async () => {
@@ -580,6 +583,7 @@
           }
         });
         toast('Rolled back: ' + done.join(', ') + '.', 'ok');
+        allOk = true;
       } catch (e) {
         const failed = list.slice().reverse()[done.length];
         let message = (failed && list.length > 1 ? failed.name + ': ' : '') + apiMessage(e);
@@ -589,7 +593,7 @@
         flags.confirming = false;
       }
 
-      await afterChange();
+      await afterChange({ action: 'rollback', ok: allOk });
     }
 
     /* ---- preview (Super Admin only) ---- */
@@ -628,7 +632,7 @@
         flags.confirming = false;
       }
 
-      await afterChange();
+      await afterChange({ action: 'confirm', ok: true });
     }
 
     async function rollbackPending(button) {
@@ -643,7 +647,7 @@
         flags.confirming = false;
       }
 
-      await afterChange();
+      await afterChange({ action: 'rollback', ok: true });
     }
 
     function renderPending(status) {

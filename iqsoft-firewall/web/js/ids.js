@@ -11,7 +11,16 @@
     active: 'ids',
     title: 'Intrusion Detection',
     subtitle: 'Detect and block network attacks',
-    content: $('page')
+    content: $('page'),
+    changes: {
+      permission: 'ids.edit',
+      commitText: 'This writes the saved intrusion detection settings, restarts the engine and loads its firewall queue rules. It can take a minute while the service starts and updates its signatures.',
+      onDone: () => refreshStatus().catch(() => {}),
+      steps: [{
+        name: 'Intrusion detection',
+        commit: '/api/ids/apply'
+      }]
+    }
   });
   if (!frame) return;
 
@@ -25,11 +34,9 @@
 
   /* ---------------- header buttons ---------------- */
 
-  const btnApply = h('button', { class: 'btn primary', type: 'button', title: 'Put the saved settings into effect' },
-    icon('i-play'), 'Apply');
   const btnRefresh = h('button', { class: 'icon-square', type: 'button', 'aria-label': 'Refresh now', title: 'Refresh now' },
     icon('i-refresh'));
-  frame.tools.append(btnApply, btnRefresh);
+  frame.tools.append(btnRefresh);
 
   /* ---------------- small helpers ---------------- */
 
@@ -99,13 +106,13 @@
     const items = [];
 
     if (st.enabled && !s.installed) {
-      items.push(['bad', 'Intrusion detection service is unavailable', 'It is not set up on this firewall. Contact support, then press Apply.']);
+      items.push(['bad', 'Intrusion detection service is unavailable', 'It is not set up on this firewall. Contact support, then press Commit.']);
     } else if (st.enabled && !s.running) {
-      items.push(['warn', 'Intrusion detection service is not running', 'Intrusion detection is switched on but the engine is stopped. Press Apply to start it.']);
+      items.push(['warn', 'Intrusion detection service is not running', 'Intrusion detection is switched on but the engine is stopped. Press Commit to start it.']);
     } else if (st.enabled && s.running && !s.ready) {
       items.push(['', 'Intrusion detection service is starting', 'It is loading its signatures. This can take a minute.']);
     } else if (!st.enabled && s.running) {
-      items.push(['warn', 'Intrusion detection is switched off, but the service is still running', 'Press Apply to stop it.']);
+      items.push(['warn', 'Intrusion detection is switched off, but the service is still running', 'Press Commit to stop it.']);
     }
 
     if (st.enabled && st.mode === 'ips' && s.installed && !s.ready) {
@@ -331,33 +338,6 @@
     return true;
   }
 
-  /* ---------------- apply ---------------- */
-
-  async function applyNow() {
-    if (isDirty()) {
-      const go = await confirmBox(
-        'Some settings on the Settings tab are not saved. Apply only uses what is already saved.\n\nApply the saved settings anyway?',
-        { ok: 'Apply saved settings', title: 'Unsaved changes' }
-      );
-      if (!go) return;
-    }
-
-    await runApply();
-  }
-
-  async function runApply() {
-    toast('Applying… this can take a minute while the service starts and updates its signatures.', 'info', 8000);
-
-    try {
-      const result = await lock([btnApply, $('btnSaveApply')], () => api('/api/ids/apply', { method: 'POST' }));
-      toast(result && result.message ? result.message : 'Applied.', 'ok');
-    } catch (e) {
-      toast(errorText(e), 'bad');
-    }
-
-    await refreshStatus().catch(() => {});
-  }
-
   /* ---------------- signature update ---------------- */
 
   async function updateRules() {
@@ -566,15 +546,8 @@
   $('settingsForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const ok = await lock([$('btnSaveSettings')], saveSettings);
-    if (ok) toast('Settings saved. Press Apply to put them into effect.', 'ok');
+    if (ok) toast('Settings saved. Press Commit to put them into effect.', 'ok');
   });
-
-  $('btnSaveApply').addEventListener('click', async () => {
-    const ok = await lock([$('btnSaveApply')], saveSettings);
-    if (ok) await runApply();
-  });
-
-  btnApply.addEventListener('click', applyNow);
 
   btnRefresh.addEventListener('click', async () => {
     btnRefresh.classList.add('spin');
