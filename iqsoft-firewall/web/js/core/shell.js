@@ -1,5 +1,8 @@
-/* Page frame and helpers for the configuration pages (Intrusion Detection, SD-WAN).
-   Load after /js/core/api.js. Pages call Shell.mount(...) once, then use the helpers. */
+/* Page frame and helpers for the configuration pages.
+   Load after /js/core/api.js. Pages call Shell.mount(...) once, then use the helpers.
+
+   Commit bar: pass `changes: { steps: [...] }` to Shell.mount and the page header gets
+   Commit and Roll back buttons (and Preview, for the Super Admin only). See setupChanges below. */
 (function () {
   'use strict';
 
@@ -12,7 +15,7 @@
     { id: 'dashboard', label: 'Dashboard', icon: 'i-home', href: '/html/dashboard.html' },
     { id: 'network', label: 'Network', icon: 'i-network', href: '/html/network.html', chev: 'down' },
     { id: 'sdwan', label: 'SD-WAN', icon: 'i-route', href: '/html/sdwan.html' },
-    { id: 'firewall', label: 'Firewall Rules', icon: 'i-shield', href: '/html/firewall.html', chev: 'right' },  
+    { id: 'firewall', label: 'Firewall Rules', icon: 'i-shield', href: '/html/firewall.html', chev: 'right' },
     { id: 'nat', label: 'NAT / Port Forwarding', icon: 'i-swap', href: '/html/nat.html', chev: 'right' },
     { id: 'threat', label: 'Threat Intelligence', icon: 'i-target', href: '/html/threat.html', chev: 'right' },
     { id: 'ids', label: 'Intrusion Detection', icon: 'i-pulse', href: '/html/ids.html', chev: 'right' },
@@ -23,7 +26,7 @@
     { id: 'vpn', label: 'VPN', icon: 'i-key', href: '/html/vpn.html', chev: 'right' },
     { id: 'monitoring', label: 'Monitoring', icon: 'i-bars', href: '/html/monitoring.html', chev: 'right' },
     { id: 'logs', label: 'Logs', icon: 'i-file', href: '/html/logs.html' },
-    { id: 'reports', label: 'Reports', icon: 'i-pie', href: '/html/reports.html' },	  
+    { id: 'reports', label: 'Reports', icon: 'i-pie', href: '/html/reports.html' },
     { id: 'system', label: 'System', icon: 'i-gear', href: '/html/system.html', chev: 'right' },
     { id: 'users', label: 'Users', icon: 'i-users', href: '/html/users.html' }
   ];
@@ -379,6 +382,336 @@
 
   applyTheme(load(THEME_KEY) === 'dark' ? 'dark' : 'light');
 
+  /* ---------------- Super Admin only ---------------- */
+
+  const guarded = [];
+  const roleHooks = [];
+
+  function isSuperAdmin() {
+    const me = Access.me();
+    return !!me && me.is_super_admin === true;
+  }
+
+  /* Shows or hides everything that was registered with superOnly(), and re-checks the buttons
+     that depend on the role. Runs on mount and again once the server has confirmed the role. */
+  function syncRole() {
+    const show = isSuperAdmin();
+
+    guarded.forEach((g) => {
+      if (show && g.marker.parentNode) g.marker.replaceWith(g.el);
+      else if (!show && g.el.parentNode) g.el.replaceWith(g.marker);
+    });
+
+    roleHooks.forEach((fn) => { try { fn(show); } catch (_) {} });
+  }
+
+  /* superOnly(element) -> element. Append it like any other element; it is taken out of the page
+     (not just hidden) for everybody except the Super Admin. */
+  function superOnly(el) {
+    guarded.push({ el, marker: document.createComment('super-admin-only') });
+    queueMicrotask(syncRole);
+    return el;
+  }
+
+  /* ---------------- Commit / Roll back / Preview ---------------- */
+
+  function apiMessage(e) {
+    if (e && e.data && typeof e.data === 'object') {
+      if (e.data.message) return e.data.message;
+      if (e.data.error) return e.data.error;
+    }
+    return errorText(e);
+  }
+
+  function previewText(step, res) {
+    if (step.previewText) return String(step.previewText(res));
+    if (typeof res === 'string') return res;
+    if (res && typeof res.config === 'string') return res.config;
+    return JSON.stringify(res, null, 2);
+  }
+
+  /* spec = {
+       permission: 'firewall.edit',          // optional: who sees Commit and Roll back
+       commitText: 'text shown in the dialog', // optional
+       rollbackText: 'text shown in the dialog', // optional
+       onDone: async () => {},                // optional: called after a commit or roll back
+       poll: true,                            // optional: always watch for a commit that waits for confirmation
+       steps: [{
+         name: 'Firewall rules',
+         commit: '/api/commit',               // POST
+         rollback: '/api/rollback',           // POST, optional
+         preview: '/api/generate',            // GET, optional (Super Admin only)
+         previewText: (res) => res.config,    // optional
+         safe: true                           // optional: the commit has a safety timer
+       }]
+     }
+     Steps run in the order given on Commit and in reverse order on Roll back.
+     A page with tabs can change what the buttons do with changes.setSteps({ steps, commitText, ... }). */
+  function setupChanges(spec, tools, noticeHost) {
+    let cur = spec;
+    let steps = [];
+    let safeStep = null;
+    let previewSteps = [];
+    let names = '';
+    const flags = { wasPending: false, confirming: false };
+    const ui = { box: null, counter: null };
+
+    const btnCommit = h('button', { class: 'btn primary', type: 'button', title: 'Put everything saved on this page into effect' },
+      icon('i-play'), 'Commit');
+    const btnPreview = h('button', { class: 'btn', type: 'button', title: 'Show what would be applied' },
+      icon('i-eye'), 'Preview');
+    const btnRollback = h('button', { class: 'btn', type: 'button', title: 'Go back to the previous committed configuration' },
+      icon('i-undo'), 'Roll back');
+
+    tools.append(btnCommit, superOnly(btnPreview), btnRollback);
+
+    function derive() {
+      steps = (cur.steps || []).filter((s) => s && s.commit);
+      safeStep = steps.find((s) => s.safe) || null;
+      previewSteps = steps.filter((s) => s.preview);
+      names = steps.map((s) => s.name).join(', ');
+
+      btnPreview.hidden = !previewSteps.length;
+
+      const ok = !cur.permission || Access.can(cur.permission);
+      btnCommit.hidden = !ok || !steps.length;
+      btnRollback.hidden = !ok || !steps.some((s) => s.rollback);
+    }
+
+    derive();
+    roleHooks.push(derive);
+
+    /* Changes what the buttons do, for pages whose tabs commit different things. */
+    function setSteps(next) {
+      cur = Object.assign({}, spec, next);
+      derive();
+    }
+
+    async function afterChange() {
+      try { await refreshPending(); } catch (_) {}
+      if (cur.onDone) {
+        try { await cur.onDone(); } catch (_) {}
+      }
+    }
+
+    /* ---- commit ---- */
+
+    function openCommit() {
+      let timer = null;
+
+      const body = h('div', null,
+        h('p', {
+          class: 'card-sub',
+          text: cur.commitText || 'This puts everything you saved on this page into effect.'
+        }));
+
+      if (names) body.append(h('p', { class: 'card-sub' }, h('b', { text: 'Applies: ' }), names));
+
+      if (safeStep) {
+        timer = h('select', { class: 'in' },
+          [[60, '60 seconds (recommended)'], [30, '30 seconds'], [120, '2 minutes'], [300, '5 minutes'], [0, 'No timer – apply permanently']]
+            .map(([v, t]) => h('option', { value: v, text: t })));
+
+        body.append(h('label', { class: 'fld' },
+          h('span', { text: 'Safety timer' }),
+          h('span', { class: 'select-wrap' }, timer),
+          h('small', { text: 'With a timer, the firewall goes back to the previous rules by itself unless you confirm that you can still reach it. Use one whenever you change rules over the network you are connected through.' })));
+      }
+
+      const cancel = h('button', { class: 'btn', type: 'button' }, 'Cancel');
+      const go = h('button', { class: 'btn primary', type: 'button' }, icon('i-play'), 'Commit now');
+      const modal = openModal({ title: 'Commit changes', body, footer: [cancel, go] });
+
+      cancel.addEventListener('click', modal.close);
+
+      go.addEventListener('click', async () => {
+        modal.setError('');
+        const seconds = timer ? Number(timer.value) : 0;
+        const done = [];
+        let last = null;
+
+        try {
+          await busy(go, async () => {
+            for (const step of steps) {
+              const url = step.commit + (step.safe && seconds > 0 ? '?confirm_within=' + seconds : '');
+              last = await api(url, { method: 'POST' });
+              done.push(step.name);
+            }
+          });
+        } catch (e) {
+          const failed = steps[done.length];
+          let message = (failed && steps.length > 1 ? failed.name + ': ' : '') + apiMessage(e);
+          if (done.length) message += ' Already committed: ' + done.join(', ') + '.';
+          modal.setError(message);
+          await afterChange();
+          return;
+        }
+
+        modal.close();
+
+        const single = steps.length === 1 && last && last.message;
+        toast(single ? last.message : 'Committed: ' + done.join(', ') + '.', 'ok');
+        await afterChange();
+      });
+    }
+
+    /* ---- roll back ---- */
+
+    async function doRollback() {
+      const list = steps.filter((s) => s.rollback);
+      if (!list.length) {
+        toast('There is nothing to roll back on this page.', 'info');
+        return;
+      }
+
+      const ok = await confirmBox(
+        cur.rollbackText || ('Go back to the previous committed configuration (' + list.map((s) => s.name).join(', ') + ')? Changes saved since then stay saved, they just stop being live.'),
+        { ok: 'Roll back', danger: true, title: 'Roll back' });
+      if (!ok) return;
+
+      flags.confirming = true;
+      const done = [];
+
+      try {
+        await busy(btnRollback, async () => {
+          for (const step of list.slice().reverse()) {
+            await api(step.rollback, { method: 'POST' });
+            done.push(step.name);
+          }
+        });
+        toast('Rolled back: ' + done.join(', ') + '.', 'ok');
+      } catch (e) {
+        const failed = list.slice().reverse()[done.length];
+        let message = (failed && list.length > 1 ? failed.name + ': ' : '') + apiMessage(e);
+        if (done.length) message += ' Already rolled back: ' + done.join(', ') + '.';
+        toast(message, 'bad');
+      } finally {
+        flags.confirming = false;
+      }
+
+      await afterChange();
+    }
+
+    /* ---- preview (Super Admin only) ---- */
+
+    async function openPreview() {
+      if (!isSuperAdmin() || !previewSteps.length) return;
+
+      const results = await busy(btnPreview, () => Promise.all(previewSteps.map(async (step) => {
+        try {
+          return { name: step.name, text: previewText(step, await api(step.preview)) };
+        } catch (e) {
+          return { name: step.name, text: 'Could not load the preview: ' + apiMessage(e) };
+        }
+      })));
+
+      const body = h('div', null, results.map((r) => h('div', null,
+        results.length > 1 ? h('h4', { text: r.name }) : null,
+        h('pre', { class: 'code mono', text: r.text || '(nothing to apply)' }))));
+
+      const close = h('button', { class: 'btn', type: 'button' }, 'Close');
+      const modal = openModal({ title: 'What a commit would apply', body, footer: [close], wide: true });
+      close.addEventListener('click', modal.close);
+    }
+
+    /* ---- safety timer: keep or undo ---- */
+
+    async function confirmPending(button) {
+      flags.confirming = true;
+
+      try {
+        const res = await busy(button, () => api('/api/commit/confirm', { method: 'POST' }));
+        toast((res && res.message) || 'Change confirmed.', 'ok');
+      } catch (e) {
+        toast(apiMessage(e), 'bad');
+      } finally {
+        flags.confirming = false;
+      }
+
+      await afterChange();
+    }
+
+    async function rollbackPending(button) {
+      flags.confirming = true;
+
+      try {
+        const res = await busy(button, () => api((safeStep && safeStep.rollback) || '/api/rollback', { method: 'POST' }));
+        toast((res && res.message) || 'Rolled back to the previous rules.', 'ok');
+      } catch (e) {
+        toast(apiMessage(e), 'bad');
+      } finally {
+        flags.confirming = false;
+      }
+
+      await afterChange();
+    }
+
+    function renderPending(status) {
+      if (!status || !status.pending) {
+        if (ui.box) {
+          clear(noticeHost);
+          ui.box = null;
+          ui.counter = null;
+        }
+
+        if (flags.wasPending && !flags.confirming) {
+          toast('The confirmation time ran out or the change was rolled back. The firewall is using the previous rules.', 'info', 9000);
+        }
+
+        flags.wasPending = false;
+        return;
+      }
+
+      flags.wasPending = true;
+
+      if (!ui.box) {
+        ui.counter = h('b', { text: '' });
+
+        const keep = h('button', { class: 'btn primary sm', type: 'button' }, icon('i-check'), 'Keep these changes');
+        const undo = h('button', { class: 'btn danger sm', type: 'button' }, icon('i-undo'), 'Roll back now');
+        keep.addEventListener('click', () => confirmPending(keep));
+        undo.addEventListener('click', () => rollbackPending(undo));
+
+        ui.box = h('div', { class: 'notice warn' },
+          icon('i-alert'),
+          h('div', null,
+            h('b', { text: 'New rules are waiting for your confirmation.' }), ' ',
+            'If you can still use the firewall, keep them. Otherwise they are rolled back automatically in ', ui.counter, '.',
+            h('div', { class: 'btn-row' }, keep, undo)));
+
+        clear(noticeHost).append(ui.box);
+      }
+
+      ui.counter.textContent = Number(status.seconds_left) + ' s';
+    }
+
+    async function refreshPending() {
+      if (!safeStep && !spec.poll) return;
+
+      try {
+        renderPending(await api('/api/commit/status'));
+        live(true, 'Live');
+      } catch (_) {
+        live(false, 'Connection lost');
+      }
+    }
+
+    btnCommit.addEventListener('click', openCommit);
+    btnRollback.addEventListener('click', doRollback);
+    btnPreview.addEventListener('click', openPreview);
+
+    return {
+      commit: openCommit,
+      rollback: doRollback,
+      preview: openPreview,
+      refresh: refreshPending,
+      setSteps,
+      start() {
+        if (safeStep || spec.poll) every(refreshPending, 3000);
+      }
+    };
+  }
+
   /* ---------------- the page frame ---------------- */
 
   function buildNav(active) {
@@ -430,12 +763,15 @@
       const old = document.querySelector('.sidebar .nav');
       if (old) old.replaceWith(buildNav(active));
 
+      syncRole();
+
       if (!Access.canView(active)) leavePage();
     } catch (_) {}
   }
 
-  /* mount({ active, title, subtitle, content }) -> { tools } or null when not signed in.
-     `content` is an element that is moved under the page heading. */
+  /* mount({ active, title, subtitle, content, changes }) -> { tools, changes } or null when not signed in.
+     `content` is an element that is moved under the page heading.
+     `changes` (optional) adds the Commit / Roll back / Preview buttons, see setupChanges. */
   function mount(opts) {
     if (!Auth.guard()) return null;
 
@@ -484,6 +820,13 @@
 
     const main = h('main', { class: 'main' }, topbar, head);
 
+    let changes = null;
+    if (opts.changes) {
+      const noticeHost = h('div', { id: 'changeNotice' });
+      main.append(noticeHost);
+      changes = setupChanges(opts.changes, tools, noticeHost);
+    }
+
     if (opts.content) {
       opts.content.hidden = false;
       main.append(opts.content);
@@ -525,14 +868,16 @@
 
     const known = Access.me();
     if (known) showUser(known);
+    syncRole();
     loadUser(opts.active);
+    if (changes) changes.start();
 
-    return { tools };
+    return { tools, changes };
   }
 
   window.Shell = {
-    mount, h, icon, clear, toast, openModal, confirmBox, busy, every, tabs, live,
+    mount, h, icon, clear, toast, openModal, confirmBox, busy, every, tabs, live, isSuperAdmin, superOnly,
     can: (p) => Access.can(p), canAny: (l) => Access.canAny(l), roleLabel: (r) => Access.roleLabel(r),
     fmtTime, fmtClock, ago, num, ms, errorText
   };
-})()
+})();

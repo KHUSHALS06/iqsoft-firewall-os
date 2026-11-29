@@ -9,7 +9,27 @@
     active: 'vpn',
     title: 'VPN',
     subtitle: 'Let devices and sites connect securely to this firewall',
-    content: $('page')
+    content: $('page'),
+    changes: {
+      permission: 'vpn.edit',
+      commitText: 'This starts, updates or stops the VPN tunnel from the settings and peers saved on this page.' + (Shell.can('firewall.edit') ? ' It then applies the firewall rules too, because the VPN port is opened by the firewall. With a safety timer, the firewall returns to the previous rules by itself unless you confirm that you can still reach it.' : ''),
+      rollbackText: 'Go back to the previous VPN configuration? Settings and peers saved since then stay in the lists.',
+      onDone: () => refreshStatus(),
+      steps: [{
+        name: 'VPN',
+        commit: '/api/vpn/commit',
+        rollback: '/api/vpn/rollback',
+        preview: '/api/vpn/generate',
+        previewText: (res) => (res && res.config) || ''
+      }].concat(Shell.can('firewall.edit') ? [{
+        name: 'Firewall rules',
+        commit: '/api/commit',
+        rollback: '/api/rollback',
+        preview: '/api/generate',
+        previewText: (res) => (res && res.config) || '',
+        safe: true
+      }] : [])
+    }
   });
   if (!frame) return;
 
@@ -23,15 +43,9 @@
     search: ''
   };
 
-  const btnApply = h('button', { class: 'btn primary', type: 'button', title: 'Put the saved VPN settings into effect' },
-    icon('i-play'), 'Apply');
-  const btnPreview = h('button', { class: 'btn', type: 'button', title: 'Show the VPN configuration that would be applied' },
-    icon('i-eye'), 'Preview');
-  const btnRollback = h('button', { class: 'btn', type: 'button', title: 'Go back to the previous VPN configuration' },
-    icon('i-undo'), 'Roll back');
   const btnRefresh = h('button', { class: 'icon-square', type: 'button', 'aria-label': 'Refresh now', title: 'Refresh now' },
     icon('i-refresh'));
-  frame.tools.append(btnApply, btnPreview, btnRollback, btnRefresh);
+  frame.tools.append(btnRefresh);
 
   function apiMessage(e) {
     if (e && e.data && typeof e.data === 'object') {
@@ -105,9 +119,9 @@
       items.push(['warn', 'VPN status is not available', state.statusError]);
     } else if (cfg && state.status) {
       if (cfg.enabled && !state.status.running) {
-        items.push(['warn', 'The VPN is switched on, but the tunnel is not running', 'Press Apply to start it.']);
+        items.push(['warn', 'The VPN is switched on, but the tunnel is not running', 'Press Commit to start it.']);
       } else if (!cfg.enabled && state.status.running) {
-        items.push(['warn', 'The VPN is switched off, but the tunnel is still running', 'Press Apply to stop it.']);
+        items.push(['warn', 'The VPN is switched off, but the tunnel is still running', 'Press Commit to stop it.']);
       }
     }
 
@@ -233,7 +247,7 @@
           comment: peer.comment || null
         }
       });
-      toast('Peer "' + peer.name + '" ' + (wanted ? 'switched on' : 'switched off') + '. Press Apply to put it into effect.', 'ok');
+      toast('Peer "' + peer.name + '" ' + (wanted ? 'switched on' : 'switched off') + '. Press Commit to put it into effect.', 'ok');
       await loadPeers();
     } catch (e) {
       box.checked = !wanted;
@@ -243,13 +257,13 @@
   }
 
   async function deletePeer(peer) {
-    const ok = await confirmBox('Delete the peer "' + peer.name + '"? It is disconnected after you press Apply.',
+    const ok = await confirmBox('Delete the peer "' + peer.name + '"? It is disconnected after you press Commit.',
       { ok: 'Delete', danger: true, title: 'Delete peer' });
     if (!ok) return;
 
     try {
       await api('/api/vpn/peers/' + encodeURIComponent(peer.id), { method: 'DELETE' });
-      toast('Peer deleted. Press Apply to put it into effect.', 'ok');
+      toast('Peer deleted. Press Commit to put it into effect.', 'ok');
       await loadPeers();
     } catch (e) {
       toast(apiMessage(e), 'bad');
@@ -448,7 +462,7 @@
       }
 
       modal.close();
-      toast((editing ? 'Peer saved' : 'Peer added') + '. Press Apply to put it into effect.', 'ok');
+      toast((editing ? 'Peer saved' : 'Peer added') + '. Press Commit to put it into effect.', 'ok');
       await loadPeers().catch((e) => toast(apiMessage(e), 'bad'));
 
       if (res && res.client_config) showClientConfig(payload.name, res.client_config);
@@ -511,50 +525,10 @@
       }));
       fillSettings();
       renderNotices();
-      $('settingsState').textContent = 'Saved. Press Apply to put it into effect.';
-      toast('VPN settings saved. Press Apply to put them into effect.', 'ok');
+      $('settingsState').textContent = 'Saved. Press Commit to put it into effect.';
+      toast('VPN settings saved. Press Commit to put them into effect.', 'ok');
     } catch (e) {
       setError('settingsError', apiMessage(e));
-    }
-  }
-
-  async function applyNow() {
-    try {
-      const res = await busy(btnApply, () => api('/api/vpn/commit', { method: 'POST' }));
-      toast((res && res.message) || 'VPN settings applied.', 'ok');
-      await refreshStatus();
-    } catch (e) {
-      toast(apiMessage(e), 'bad', 12000);
-    }
-  }
-
-  async function rollbackNow() {
-    const ok = await confirmBox('Go back to the previous VPN configuration? Settings and peers saved since then stay in the lists.',
-      { ok: 'Roll back', danger: true, title: 'Roll back' });
-    if (!ok) return;
-
-    try {
-      const res = await busy(btnRollback, () => api('/api/vpn/rollback', { method: 'POST' }));
-      toast((res && res.message) || 'Rolled back to the previous VPN configuration.', 'ok');
-      await refreshStatus();
-    } catch (e) {
-      toast(apiMessage(e), 'bad', 12000);
-    }
-  }
-
-  async function previewConfig() {
-    try {
-      const res = await busy(btnPreview, () => api('/api/vpn/generate'));
-      const close = h('button', { class: 'btn', type: 'button' }, 'Close');
-      const modal = openModal({
-        title: 'VPN configuration that would be applied',
-        body: h('pre', { class: 'code mono', text: (res && res.config) || '' }),
-        footer: [close],
-        wide: true
-      });
-      close.addEventListener('click', modal.close);
-    } catch (e) {
-      toast(apiMessage(e), 'bad');
     }
   }
 
@@ -573,9 +547,6 @@
   $('settingsForm').addEventListener('submit', saveSettings);
   $('sPubKey').addEventListener('focus', (ev) => ev.target.select());
 
-  btnApply.addEventListener('click', applyNow);
-  btnPreview.addEventListener('click', previewConfig);
-  btnRollback.addEventListener('click', rollbackNow);
   btnRefresh.addEventListener('click', () => busy(btnRefresh, reloadAll));
 
   reloadAll();

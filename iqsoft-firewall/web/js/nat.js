@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const { h, icon, clear, toast, openModal, confirmBox, busy, every, tabs, live, errorText } = Shell;
+  const { h, icon, clear, toast, openModal, confirmBox, busy, tabs, errorText } = Shell;
 
   const $ = (id) => document.getElementById(id);
 
@@ -9,7 +9,20 @@
     active: 'nat',
     title: 'NAT / Port Forwarding',
     subtitle: 'Publish LAN services and map public addresses to internal hosts',
-    content: $('page')
+    content: $('page'),
+    changes: {
+      permission: 'nat.edit',
+      commitText: 'This puts all saved firewall settings into effect, including the NAT rules on this page. With a safety timer, the firewall returns to the previous rules by itself unless you confirm that you can still reach it.',
+      rollbackText: 'Go back to the previous firewall ruleset? Rules saved since then stay in the lists.',
+      steps: [{
+        name: 'Firewall and NAT rules',
+        commit: '/api/commit',
+        rollback: '/api/rollback',
+        preview: '/api/generate',
+        previewText: (res) => (res && res.config) || '',
+        safe: true
+      }]
+    }
   });
   if (!frame) return;
 
@@ -17,16 +30,12 @@
     forwards: [],
     onetoone: [],
     pfSearch: '',
-    nnSearch: '',
-    wasPending: false,
-    quiet: false
+    nnSearch: ''
   };
 
-  const btnApply = h('button', { class: 'btn primary', type: 'button', title: 'Put the saved rules into effect' },
-    icon('i-play'), 'Apply');
   const btnRefresh = h('button', { class: 'icon-square', type: 'button', 'aria-label': 'Refresh now', title: 'Refresh now' },
     icon('i-refresh'));
-  frame.tools.append(btnApply, btnRefresh);
+  frame.tools.append(btnRefresh);
 
   function apiMessage(e) {
     if (e && e.data && typeof e.data === 'object') {
@@ -200,7 +209,7 @@
 
     try {
       await api(base + encodeURIComponent(rule.id), { method: 'PUT', body: Object.assign({}, rule, { enabled: wanted }) });
-      toast('"' + rule.name + '" ' + (wanted ? 'enabled' : 'disabled') + '. Press Apply to put it into effect.', 'ok');
+      toast('"' + rule.name + '" ' + (wanted ? 'enabled' : 'disabled') + '. Press Commit to put it into effect.', 'ok');
       await reload();
     } catch (e) {
       box.checked = !wanted;
@@ -210,7 +219,7 @@
   }
 
   async function deleteRule(base, rule, label, reload) {
-    const ok = await confirmBox('Delete the ' + label + ' "' + rule.name + '"? It stays active on the firewall until you press Apply.',
+    const ok = await confirmBox('Delete the ' + label + ' "' + rule.name + '"? It stays active on the firewall until you press Commit.',
       { ok: 'Delete', danger: true, title: 'Delete ' + label });
     if (!ok) return;
 
@@ -257,7 +266,7 @@
       }
 
       modal.close();
-      toast((opts.editing ? 'Saved' : 'Added') + '. Press Apply to put it into effect.', 'ok');
+      toast((opts.editing ? 'Saved' : 'Added') + '. Press Commit to put it into effect.', 'ok');
       await opts.reload().catch((e) => toast(apiMessage(e), 'bad'));
     }
   }
@@ -392,131 +401,11 @@
     });
   }
 
-  function openApply() {
-    const timer = h('select', { class: 'in' },
-      [[60, '60 seconds (recommended)'], [30, '30 seconds'], [120, '2 minutes'], [300, '5 minutes'], [0, 'No timer – apply permanently']]
-        .map(([v, t]) => h('option', { value: v, text: t })));
-
-    const body = h('div', null,
-      h('p', { class: 'card-sub', text: 'This puts all saved firewall settings into effect, including the NAT rules on this page. With a safety timer, the firewall returns to the previous rules by itself unless you confirm that you can still reach it.' }),
-      h('label', { class: 'fld' },
-        h('span', { text: 'Safety timer' }),
-        h('span', { class: 'select-wrap' }, timer),
-        h('small', { text: 'Use a timer whenever you change rules over the network you are connected through.' })));
-
-    const cancel = h('button', { class: 'btn', type: 'button' }, 'Cancel');
-    const go = h('button', { class: 'btn primary', type: 'button' }, icon('i-play'), 'Apply now');
-
-    const modal = openModal({ title: 'Apply firewall rules', body, footer: [cancel, go] });
-
-    cancel.addEventListener('click', modal.close);
-    go.addEventListener('click', async () => {
-      modal.setError('');
-      const seconds = Number(timer.value);
-
-      try {
-        const res = await busy(go, () => api('/api/commit' + (seconds > 0 ? '?confirm_within=' + seconds : ''), { method: 'POST' }));
-        modal.close();
-        toast((res && res.message) || 'Firewall rules applied.', 'ok');
-        await refreshPending();
-      } catch (e) {
-        modal.setError(apiMessage(e));
-      }
-    });
-  }
-
-  async function doRollback() {
-    const ok = await confirmBox('Go back to the previous firewall ruleset? Rules saved since then stay in the lists.',
-      { ok: 'Roll back', danger: true, title: 'Roll back' });
-    if (!ok) return;
-
-    state.quiet = true;
-
-    try {
-      const res = await api('/api/rollback', { method: 'POST' });
-      toast((res && res.message) || 'Rolled back to the previous rules.', 'ok');
-    } catch (e) {
-      toast(apiMessage(e), 'bad');
-    } finally {
-      state.quiet = false;
-    }
-
-    await refreshPending();
-  }
-
-  async function confirmPending(button) {
-    state.quiet = true;
-
-    try {
-      const res = await busy(button, () => api('/api/commit/confirm', { method: 'POST' }));
-      toast((res && res.message) || 'Change confirmed.', 'ok');
-    } catch (e) {
-      toast(apiMessage(e), 'bad');
-    } finally {
-      state.quiet = false;
-    }
-
-    await refreshPending();
-  }
-
-  const pendingUi = { box: null, counter: null };
-
-  function renderPending(status) {
-    const notice = $('notice');
-
-    if (!status || !status.pending) {
-      if (pendingUi.box) {
-        clear(notice);
-        pendingUi.box = null;
-        pendingUi.counter = null;
-      }
-
-      if (state.wasPending && !state.quiet) {
-        toast('The confirmation time ran out or the change was rolled back. The firewall is using the previous rules.', 'info', 9000);
-      }
-
-      state.wasPending = false;
-      return;
-    }
-
-    state.wasPending = true;
-
-    if (!pendingUi.box) {
-      pendingUi.counter = h('b', { text: '' });
-
-      const confirmBtn = h('button', { class: 'btn primary sm', type: 'button' }, icon('i-check'), 'Keep these rules');
-      const undoBtn = h('button', { class: 'btn danger sm', type: 'button' }, icon('i-undo'), 'Roll back now');
-      confirmBtn.addEventListener('click', () => confirmPending(confirmBtn));
-      undoBtn.addEventListener('click', doRollback);
-
-      pendingUi.box = h('div', { class: 'notice warn' },
-        icon('i-alert'),
-        h('div', null,
-          h('b', { text: 'New rules are waiting for your confirmation.' }), ' ',
-          'If you can still use the firewall, keep them. Otherwise they are rolled back automatically in ', pendingUi.counter, '.',
-          h('div', { class: 'btn-row' }, confirmBtn, undoBtn)));
-
-      clear(notice).append(pendingUi.box);
-    }
-
-    pendingUi.counter.textContent = Number(status.seconds_left) + ' s';
-  }
-
-  async function refreshPending() {
-    try {
-      const status = await api('/api/commit/status');
-      renderPending(status);
-      live(true, 'Live');
-    } catch (_) {
-      live(false, 'Connection lost');
-    }
-  }
-
   async function reloadAll() {
     await Promise.allSettled([
       loadForwards().catch((e) => toast(apiMessage(e), 'bad')),
       loadOneToOne().catch((e) => toast(apiMessage(e), 'bad')),
-      refreshPending()
+      frame.changes.refresh()
     ]);
   }
 
@@ -527,9 +416,7 @@
   $('btnAddForward').addEventListener('click', () => openForwardForm(null));
   $('btnAddOneToOne').addEventListener('click', () => openOneToOneForm(null));
 
-  btnApply.addEventListener('click', openApply);
   btnRefresh.addEventListener('click', () => busy(btnRefresh, reloadAll));
 
   reloadAll();
-  every(refreshPending, 3000);
 })();
