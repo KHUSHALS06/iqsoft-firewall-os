@@ -12,7 +12,12 @@ impl DnsRepository {
                 listen_interfaces,
                 upstream_servers,
                 local_domain,
-                use_dhcp_hostnames
+                use_dhcp_hostnames,
+                cache_size_mb,
+                cache_min_ttl,
+                cache_max_ttl,
+                prefetch,
+                serve_stale
             FROM dns_config
             WHERE id = 1
             "#,
@@ -32,7 +37,12 @@ impl DnsRepository {
                 listen_interfaces = ?,
                 upstream_servers = ?,
                 local_domain = ?,
-                use_dhcp_hostnames = ?
+                use_dhcp_hostnames = ?,
+                cache_size_mb = ?,
+                cache_min_ttl = ?,
+                cache_max_ttl = ?,
+                prefetch = ?,
+                serve_stale = ?
             WHERE id = 1
             "#,
         )
@@ -41,6 +51,11 @@ impl DnsRepository {
         .bind(config.upstream_servers.join(","))
         .bind(config.local_domain)
         .bind(config.use_dhcp_hostnames)
+        .bind(config.cache_size_mb as i64)
+        .bind(config.cache_min_ttl as i64)
+        .bind(config.cache_max_ttl as i64)
+        .bind(config.prefetch)
+        .bind(config.serve_stale)
         .execute(pool)
         .await?;
 
@@ -141,7 +156,12 @@ impl DnsRepository {
                 listen_interfaces = ?,
                 upstream_servers = ?,
                 local_domain = ?,
-                use_dhcp_hostnames = ?
+                use_dhcp_hostnames = ?,
+                cache_size_mb = ?,
+                cache_min_ttl = ?,
+                cache_max_ttl = ?,
+                prefetch = ?,
+                serve_stale = ?
             WHERE id = 1
             "#,
         )
@@ -150,6 +170,11 @@ impl DnsRepository {
         .bind(config.upstream_servers.join(","))
         .bind(config.local_domain)
         .bind(config.use_dhcp_hostnames)
+        .bind(config.cache_size_mb as i64)
+        .bind(config.cache_min_ttl as i64)
+        .bind(config.cache_max_ttl as i64)
+        .bind(config.prefetch)
+        .bind(config.serve_stale)
         .execute(&mut *tx)
         .await?;
 
@@ -194,6 +219,11 @@ impl DnsRepository {
                 .collect(),
             local_domain: row.get("local_domain"),
             use_dhcp_hostnames: row.get::<i64, _>("use_dhcp_hostnames") != 0,
+            cache_size_mb: row.get::<i64, _>("cache_size_mb").max(0) as u32,
+            cache_min_ttl: row.get::<i64, _>("cache_min_ttl").max(0) as u32,
+            cache_max_ttl: row.get::<i64, _>("cache_max_ttl").max(0) as u32,
+            prefetch: row.get::<i64, _>("prefetch") != 0,
+            serve_stale: row.get::<i64, _>("serve_stale") != 0,
         }
     }
 }

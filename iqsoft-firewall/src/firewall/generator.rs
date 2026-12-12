@@ -1574,6 +1574,11 @@ table ip nat {
                 upstream_servers: vec!["1.1.1.1".to_string()],
                 local_domain: None,
                 use_dhcp_hostnames: false,
+                cache_size_mb: 32,
+                cache_min_ttl: 60,
+                cache_max_ttl: 86_400,
+                prefetch: true,
+                serve_stale: true,
             },
         )
         .await

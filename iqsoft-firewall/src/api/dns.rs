@@ -7,7 +7,7 @@ use axum::{
 use serde_json::json;
 use crate::{
     app_state::AppState,
-    dns::{commit::DnsCommit, filter::DnsFilterData, generator::DnsGenerator},
+    dns::{cache::DnsCache, commit::DnsCommit, filter::DnsFilterData, generator::DnsGenerator},
     models::dns::{DnsConfig, DnsStaticRecord},
     repository::dns_repository::DnsRepository,
     services::dns_service::DnsService,
@@ -104,7 +104,12 @@ pub async fn generate_config(State(state): State<AppState>) -> impl IntoResponse
         }
     };
 
-    match DnsGenerator::render(&config, &records, &filter) {
+    let listen = match DnsGenerator::resolve_listen(&config) {
+        Ok(l) => l,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    };
+
+    match DnsGenerator::render(&config, &records, &filter, &listen) {
         Ok(rendered) => (StatusCode::OK, Json(json!({ "config": rendered }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     }
@@ -125,6 +130,26 @@ pub async fn commit(State(state): State<AppState>) -> impl IntoResponse {
 
 pub async fn rollback(State(state): State<AppState>) -> impl IntoResponse {
     match DnsCommit::rollback(&state.db, &state.commit_lock).await {
+        Ok(message) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "message": message })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "status": "error", "message": e })),
+        ),
+    }
+}
+
+pub async fn cache_stats() -> impl IntoResponse {
+    match DnsCache::stats().await {
+        Ok(stats) => (StatusCode::OK, Json(json!(stats))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+pub async fn flush_cache() -> impl IntoResponse {
+    match DnsCache::flush().await {
         Ok(message) => (
             StatusCode::OK,
             Json(json!({ "status": "ok", "message": message })),

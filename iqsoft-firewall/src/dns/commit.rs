@@ -1,5 +1,5 @@
 use crate::dns::filter::DnsFilterData;
-use crate::dns::generator::DnsGenerator;
+use crate::dns::generator::{DnsGenerator, UNBOUND_CONF_PATH};
 use crate::models::dns::DnsSnapshot;
 use crate::repository::dns_repository::DnsRepository;
 use sqlx::SqlitePool;
@@ -12,7 +12,12 @@ const CURRENT_PATH: &str = "config-history/current.dns.conf";
 const PREVIOUS_PATH: &str = "config-history/previous.dns.conf";
 const CURRENT_DB_PATH: &str = "config-history/current.dns.json";
 const PREVIOUS_DB_PATH: &str = "config-history/previous.dns.json";
-const DNSMASQ_CONF_PATH: &str = "/etc/iqsoft/dnsmasq.d/dns.conf";
+const DNS_SERVICE: &str = "unbound";
+
+// Older versions served DNS (and DHCP) from dnsmasq. Until DHCP has been committed
+// to Kea, dnsmasq may still be running DHCP, so these are only used to free port 53.
+const LEGACY_DNSMASQ_DNS_CONF: &str = "/etc/iqsoft/dnsmasq.d/dns.conf";
+const DNSMASQ_DHCP_CONF: &str = "/etc/iqsoft/dnsmasq.d/dhcp.conf";
 const DNSMASQ_SERVICE: &str = "dnsmasq";
 
 pub struct DnsCommit;
@@ -41,7 +46,8 @@ impl DnsCommit {
 
         let filter = DnsFilterData::load(pool).await?;
 
-        let rendered = DnsGenerator::render(&config, &records, &filter)?;
+        let listen = DnsGenerator::resolve_listen(&config)?;
+        let rendered = DnsGenerator::render(&config, &records, &filter, &listen)?;
         let enabled = config.enabled;
 
         let snapshot = DnsSnapshot { config, records };
@@ -56,14 +62,18 @@ impl DnsCommit {
             })?;
         }
 
-        let backup = fs::read_to_string(DNSMASQ_CONF_PATH).ok();
+        if enabled {
+            Self::retire_dnsmasq_dns().await;
+        }
+
+        let backup = fs::read_to_string(UNBOUND_CONF_PATH).ok();
 
         Self::write_live_config(&rendered)?;
 
-        if let Err(e) = Self::apply_service().await {
+        if let Err(e) = Self::apply_service(enabled).await {
             if let Some(old) = &backup {
-                let _ = fs::write(DNSMASQ_CONF_PATH, old);
-                let _ = Self::apply_service().await;
+                let _ = fs::write(UNBOUND_CONF_PATH, old);
+                let _ = Self::apply_service(old.contains("forward-zone:")).await;
             }
             return Err(format!(
                 "Applying DNS configuration failed, previous configuration restored: {}",
@@ -116,9 +126,13 @@ impl DnsCommit {
             })?;
         }
 
+        if enabled {
+            Self::retire_dnsmasq_dns().await;
+        }
+
         Self::write_live_config(&previous_conf)?;
 
-        Self::apply_service()
+        Self::apply_service(enabled)
             .await
             .map_err(|e| format!("Rollback apply failed: {}", e))?;
 
@@ -149,60 +163,103 @@ impl DnsCommit {
     }
 
     fn write_live_config(content: &str) -> Result<(), String> {
-        if let Some(parent) = Path::new(DNSMASQ_CONF_PATH).parent() {
+        if let Some(parent) = Path::new(UNBOUND_CONF_PATH).parent() {
             let _ = fs::create_dir_all(parent);
         }
-        fs::write(DNSMASQ_CONF_PATH, content).map_err(|e| {
-            format!("Failed to write {}: {}", DNSMASQ_CONF_PATH, e)
+        fs::write(UNBOUND_CONF_PATH, content).map_err(|e| {
+            format!("Failed to write {}: {}", UNBOUND_CONF_PATH, e)
         })
     }
 
     async fn test_config(path: &str) -> Result<(), String> {
-        let output = Command::new("dnsmasq")
-            .arg("--test")
-            .arg(format!("--conf-file={}", path))
+        let output = Command::new("unbound-checkconf")
+            .arg(path)
             .output()
             .await
-            .map_err(|e| format!("Could not run the DNS service: {}", e))?;
+            .map_err(|e| format!("Could not run the DNS service check: {}", e))?;
 
         if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+            let mut text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if text.is_empty() {
+                text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            }
+            return Err(text);
         }
 
         Ok(())
     }
 
-    async fn apply_service() -> Result<(), String> {
-        let output = Command::new("systemctl")
-            .arg("restart")
+    /// Hands port 53 over from dnsmasq. Before Unbound, dnsmasq answered DNS from its
+    /// own dns.conf; leaving that file behind (or an older dhcp.conf without
+    /// "port=0") would make dnsmasq keep port 53 and Unbound fail to start.
+    async fn retire_dnsmasq_dns() {
+        if !Path::new(LEGACY_DNSMASQ_DNS_CONF).exists() {
+            return;
+        }
+
+        let _ = fs::remove_file(LEGACY_DNSMASQ_DNS_CONF);
+
+        let dhcp_conf = fs::read_to_string(DNSMASQ_DHCP_CONF).unwrap_or_default();
+        if !dhcp_conf.lines().any(|l| l.trim() == "port=0") {
+            let fixed = if dhcp_conf.is_empty() {
+                "port=0\nbind-interfaces\n".to_string()
+            } else {
+                format!("port=0\n{}", dhcp_conf)
+            };
+            if let Some(parent) = Path::new(DNSMASQ_DHCP_CONF).parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(DNSMASQ_DHCP_CONF, fixed);
+        }
+
+        let still_needed = fs::read_to_string(DNSMASQ_DHCP_CONF)
+            .map(|c| c.contains("dhcp-range="))
+            .unwrap_or(false);
+        let action = if still_needed { "try-restart" } else { "stop" };
+
+        let _ = Command::new("systemctl")
+            .arg(action)
             .arg(DNSMASQ_SERVICE)
+            .output()
+            .await;
+    }
+
+    async fn apply_service(enabled: bool) -> Result<(), String> {
+        let action = if enabled { "restart" } else { "stop" };
+
+        let output = Command::new("systemctl")
+            .arg(action)
+            .arg(DNS_SERVICE)
             .output()
             .await
             .map_err(|e| format!("Could not run systemctl: {}", e))?;
 
         if !output.status.success() {
             return Err(format!(
-                "systemctl restart {} failed: {}",
-                DNSMASQ_SERVICE,
+                "systemctl {} {} failed: {}",
+                action,
+                DNS_SERVICE,
                 String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
 
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        if enabled {
+            tokio::time::sleep(Duration::from_millis(700)).await;
 
-        let active = Command::new("systemctl")
-            .arg("is-active")
-            .arg("--quiet")
-            .arg(DNSMASQ_SERVICE)
-            .status()
-            .await
-            .map_err(|e| format!("Could not run systemctl: {}", e))?;
+            let active = Command::new("systemctl")
+                .arg("is-active")
+                .arg("--quiet")
+                .arg(DNS_SERVICE)
+                .status()
+                .await
+                .map_err(|e| format!("Could not run systemctl: {}", e))?;
 
-        if !active.success() {
-            return Err(format!(
-                "{} did not stay running after restart — check 'journalctl -u {}'",
-                DNSMASQ_SERVICE, DNSMASQ_SERVICE
-            ));
+            if !active.success() {
+                return Err(format!(
+                    "{} did not stay running after restart — check 'journalctl -u {}'",
+                    DNS_SERVICE, DNS_SERVICE
+                ));
+            }
         }
 
         Ok(())

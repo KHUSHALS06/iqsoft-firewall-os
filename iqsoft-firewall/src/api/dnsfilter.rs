@@ -23,7 +23,7 @@ async fn apply_sni_policy(state: &AppState) {
 }
 
 
-/// Writes the saved DNS filter into the live dnsmasq config and restarts it,
+/// Writes the saved DNS filter into the live Unbound config and restarts it,
 /// exactly like "Apply" on the DNS server page. The change is already stored
 /// in the database at this point, so a failure here is reported to the caller
 /// (applied = false) instead of failing the whole request.
@@ -31,7 +31,7 @@ async fn apply_dns(state: &AppState) -> serde_json::Value {
     match DnsCommit::commit(&state.db, &state.commit_lock).await {
         Ok(message) => json!({ "applied": true, "apply_message": message }),
         Err(e) => {
-            eprintln!("ERROR: DNS filter saved but not applied to dnsmasq: {}", e);
+            eprintln!("ERROR: DNS filter saved but not applied to Unbound: {}", e);
             json!({ "applied": false, "apply_error": e })
         }
     }

@@ -483,6 +483,14 @@ fn build_router(state: AppState) -> Router {
             get(dns_api::generate_config),
         )
         .route(
+            "/api/dns/cache",
+            get(dns_api::cache_stats),
+        )
+        .route(
+            "/api/dns/cache/flush",
+            post(dns_api::flush_cache),
+        )
+        .route(
             "/api/dns/commit",
             post(dns_api::commit),
         )

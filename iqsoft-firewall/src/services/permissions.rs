@@ -169,6 +169,7 @@ const EDIT_PATHS: &[&str] = &[
     "/api/dhcp/rollback",
     "/api/dns/commit",
     "/api/dns/rollback",
+    "/api/dns/cache/flush",
     "/api/routes/commit",
     "/api/routes/rollback",
     "/api/vpn/commit",

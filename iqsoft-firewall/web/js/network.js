@@ -595,7 +595,7 @@
   async function loadDnsConfig() {
     let cfg = null;
     try { cfg = await api('/api/dns/config'); } catch (_) { cfg = null; }
-    const d = Object.assign({ enabled: false, listen_interfaces: [], upstream_servers: ['1.1.1.1', '8.8.8.8'], local_domain: null, use_dhcp_hostnames: true }, cfg || {});
+    const d = Object.assign({ enabled: false, listen_interfaces: [], upstream_servers: ['1.1.1.1', '8.8.8.8'], local_domain: null, use_dhcp_hostnames: true, cache_size_mb: 32, cache_min_ttl: 60, cache_max_ttl: 86400, prefetch: true, serve_stale: true }, cfg || {});
     state.dns = d;
 
     const kit = formKit();
@@ -606,16 +606,30 @@
       kit.fld('Listen on interfaces', listen.node, 'Tick the interfaces that should answer DNS queries.', 'span-all'),
       kit.fld('Upstream DNS servers', kit.input('upstream_servers', { type: 'text', class: 'in mono', placeholder: '1.1.1.1, 8.8.8.8', value: list(d.upstream_servers).join(', ') }), 'Comma separated.'),
       kit.fld('Local domain (optional)', kit.input('local_domain', { type: 'text', placeholder: 'lan.example', value: d.local_domain })),
-      kit.toggle('use_dhcp_hostnames', 'Use DHCP hostnames', 'Resolve names of devices that got an address from the DHCP server.', d.use_dhcp_hostnames));
+      kit.toggle('use_dhcp_hostnames', 'Use DHCP hostnames', 'Resolve names of devices that got an address from the DHCP server.', d.use_dhcp_hostnames),
+      kit.fld('Cache size (MB)', kit.input('cache_size_mb', { type: 'number', min: 4, max: 1024, step: 1, value: d.cache_size_mb }), 'Memory for cached answers (4–1024 MB).'),
+      kit.fld('Minimum cache time (seconds)', kit.input('cache_min_ttl', { type: 'number', min: 0, max: 3600, step: 1, value: d.cache_min_ttl }), 'Answers are kept at least this long, even if the site asks for less.'),
+      kit.fld('Maximum cache time (seconds)', kit.input('cache_max_ttl', { type: 'number', min: 60, max: 604800, step: 1, value: d.cache_max_ttl }), '86400 = 1 day.'),
+      kit.toggle('prefetch', 'Refresh popular names early', 'Renews frequently used names just before they expire so lookups stay fast.', d.prefetch),
+      kit.toggle('serve_stale', 'Keep answering if upstream is down', 'Use an expired cached answer while the upstream servers are slow or unreachable.', d.serve_stale));
 
     configForm($('dnsForm'), grid, kit, () => {
       const up = splitList(kit.c.upstream_servers.value);
       if (!up.length) return { error: 'Enter at least one upstream DNS server.', field: 'upstream_servers' };
       const ifs = listen.values();
       if (kit.c.enabled.checked && !ifs.length) return { error: 'Tick at least one interface to listen on.' };
+      const size = Number(kit.c.cache_size_mb.value);
+      if (!Number.isInteger(size) || size < 4 || size > 1024) return { error: 'Cache size must be a whole number between 4 and 1024 MB.', field: 'cache_size_mb' };
+      const minTtl = Number(kit.c.cache_min_ttl.value);
+      if (!Number.isInteger(minTtl) || minTtl < 0 || minTtl > 3600) return { error: 'Minimum cache time must be a whole number between 0 and 3600 seconds.', field: 'cache_min_ttl' };
+      const maxTtl = Number(kit.c.cache_max_ttl.value);
+      if (!Number.isInteger(maxTtl) || maxTtl < 60 || maxTtl > 604800) return { error: 'Maximum cache time must be a whole number between 60 seconds and 7 days.', field: 'cache_max_ttl' };
+      if (minTtl > maxTtl) return { error: 'Minimum cache time cannot be longer than the maximum.', field: 'cache_min_ttl' };
       return { payload: {
         enabled: kit.c.enabled.checked, listen_interfaces: ifs, upstream_servers: up,
-        local_domain: kit.text('local_domain'), use_dhcp_hostnames: kit.c.use_dhcp_hostnames.checked
+        local_domain: kit.text('local_domain'), use_dhcp_hostnames: kit.c.use_dhcp_hostnames.checked,
+        cache_size_mb: size, cache_min_ttl: minTtl, cache_max_ttl: maxTtl,
+        prefetch: kit.c.prefetch.checked, serve_stale: kit.c.serve_stale.checked
       } };
     }, '/api/dns/config', 'DNS settings saved. Press Commit to make them live.');
   }

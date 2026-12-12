@@ -1,50 +1,185 @@
+use crate::dhcp::leases::DhcpLeases;
 use crate::dns::filter::DnsFilterData;
 use crate::models::dhcp::DhcpSnapshot;
 use crate::models::dns::{DnsConfig, DnsStaticRecord};
 use crate::services::dns_service::DnsService;
+use ipnet::Ipv4Net;
+use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fs;
 use std::net::Ipv4Addr;
+use std::process::Command;
 
 pub const DHCP_SNAPSHOT_PATH: &str = "config-history/current.dhcp.json";
+
+/// Where the generated Unbound configuration is written.
+pub const UNBOUND_CONF_PATH: &str = "/etc/unbound/unbound.conf";
+/// Unix socket `unbound-control` talks to (cache statistics and flushing).
+pub const UNBOUND_CONTROL_SOCKET: &str = "/run/unbound.ctl";
+
+/// One IPv4 address Unbound answers on, with the network it belongs to.
+/// Unbound listens on addresses (not interface names) and refuses every
+/// client that no access-control line allows, so both are needed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenAddr {
+    pub ip: Ipv4Addr,
+    pub network: Ipv4Net,
+}
 
 pub struct DnsGenerator;
 
 impl DnsGenerator {
+    /// Turns the configured listen interfaces into the addresses Unbound binds to.
+    pub fn resolve_listen(config: &DnsConfig) -> Result<Vec<ListenAddr>, String> {
+        if !config.enabled {
+            return Ok(Vec::new());
+        }
+
+        let mut out: Vec<ListenAddr> = Vec::new();
+
+        for iface in &config.listen_interfaces {
+            let output = Command::new("ip")
+                .args(["-j", "-4", "addr", "show", "dev", iface])
+                .output()
+                .map_err(|e| format!("Could not run ip: {}", e))?;
+
+            if !output.status.success() {
+                return Err(format!(
+                    "Could not read the addresses of '{}': {}",
+                    iface,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+
+            for addr in Self::parse_ip_json(iface, &output.stdout)? {
+                if !out.contains(&addr) {
+                    out.push(addr);
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    pub fn parse_ip_json(iface: &str, raw: &[u8]) -> Result<Vec<ListenAddr>, String> {
+        let parsed: Value = serde_json::from_slice(raw)
+            .map_err(|e| format!("Could not read the output of ip: {}", e))?;
+
+        let mut found = Vec::new();
+
+        for item in parsed.as_array().cloned().unwrap_or_default() {
+            for a in item
+                .get("addr_info")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+            {
+                if a.get("family").and_then(|v| v.as_str()) != Some("inet") {
+                    continue;
+                }
+                if a.get("scope").and_then(|v| v.as_str()) == Some("link") {
+                    continue;
+                }
+                let ip: Ipv4Addr = match a
+                    .get("local")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse().ok())
+                {
+                    Some(ip) => ip,
+                    None => continue,
+                };
+                let prefix = a.get("prefixlen").and_then(|v| v.as_u64()).unwrap_or(32) as u8;
+                if let Ok(net) = Ipv4Net::new(ip, prefix) {
+                    found.push(ListenAddr {
+                        ip,
+                        network: net.trunc(),
+                    });
+                }
+            }
+        }
+
+        if found.is_empty() {
+            return Err(format!(
+                "Interface '{}' has no IPv4 address, so the DNS server cannot listen on it",
+                iface
+            ));
+        }
+
+        Ok(found)
+    }
+
     pub fn render(
         config: &DnsConfig,
         records: &[DnsStaticRecord],
         filter: &DnsFilterData,
+        listen: &[ListenAddr],
     ) -> Result<String, String> {
-        let mut out = String::new();
-
-        // dnsmasq refuses a single-value option such as "port" when it appears in more
-        // than one of the files it loads, so this file is the only place that sets it.
-        // Disabled means "port=0" (DHCP can still run); enabled means no port line,
-        // which leaves DNS on its default port.
         if !config.enabled {
-            out.push_str("port=0\n");
-            return Ok(out);
+            return Ok("# DNS server disabled\n".to_string());
         }
 
         DnsService::validate_config(config, records)?;
 
-        out.push_str("no-resolv\n");
-        out.push_str("no-hosts\n");
-        out.push_str("bind-interfaces\n");
-
-        for iface in &config.listen_interfaces {
-            out.push_str(&format!("interface={}\n", iface));
+        if listen.is_empty() {
+            return Err("No listen address found for the DNS server".into());
         }
 
-        for server in &config.upstream_servers {
-            out.push_str(&format!("server={}\n", server));
+        let mut out = String::new();
+        out.push_str("# Generated by iqsoft-firewall. Do not edit by hand.\n");
+        out.push_str("server:\n");
+        out.push_str("    chroot: \"\"\n");
+        out.push_str("    pidfile: \"/run/unbound.pid\"\n");
+        out.push_str("    port: 53\n");
+        out.push_str("    do-ip4: yes\n");
+        out.push_str("    do-ip6: no\n");
+        out.push_str("    do-udp: yes\n");
+        out.push_str("    do-tcp: yes\n");
+        // Lets Unbound start before the LAN address is up at boot.
+        out.push_str("    ip-freebind: yes\n");
+        out.push_str("    hide-identity: yes\n");
+        out.push_str("    hide-version: yes\n");
+        out.push_str("    qname-minimisation: yes\n");
+        out.push_str("    harden-glue: yes\n");
+        // Needed for the cache entry counts shown on the DNS page.
+        out.push_str("    extended-statistics: yes\n");
+
+        let mut nets: BTreeSet<String> = BTreeSet::new();
+        for l in listen {
+            out.push_str(&format!("    interface: {}\n", l.ip));
+            nets.insert(l.network.to_string());
+        }
+        // Unbound answers nobody by default except localhost.
+        for net in &nets {
+            out.push_str(&format!("    access-control: {} allow\n", net));
         }
 
+        // ---- cache ----
+        let msg_mb = (config.cache_size_mb / 3).max(1);
+        let rrset_mb = config.cache_size_mb.saturating_sub(msg_mb).max(1);
+        out.push_str(&format!("    msg-cache-size: {}m\n", msg_mb));
+        out.push_str(&format!("    rrset-cache-size: {}m\n", rrset_mb));
+        out.push_str(&format!("    cache-min-ttl: {}\n", config.cache_min_ttl));
+        out.push_str(&format!("    cache-max-ttl: {}\n", config.cache_max_ttl));
+        out.push_str(&format!(
+            "    prefetch: {}\n",
+            if config.prefetch { "yes" } else { "no" }
+        ));
+        if config.serve_stale {
+            out.push_str("    serve-expired: yes\n");
+            out.push_str("    serve-expired-ttl: 86400\n");
+            out.push_str("    serve-expired-reply-ttl: 30\n");
+            out.push_str("    serve-expired-client-timeout: 1800\n");
+        } else {
+            out.push_str("    serve-expired: no\n");
+        }
+
+        // ---- local names ----
         if let Some(domain) = &config.local_domain {
-            out.push_str(&format!("domain={}\n", domain));
-            out.push_str("expand-hosts\n");
-            out.push_str(&format!("local=/{}/\n", domain));
+            // Names under the local domain are answered here only, never forwarded.
+            out.push_str(&format!("    local-zone: \"{}.\" static\n", domain));
         }
+
+        let mut seen: BTreeSet<String> = BTreeSet::new();
 
         for record in records {
             if let Err(e) = DnsService::validate_record(record) {
@@ -54,72 +189,224 @@ impl DnsGenerator {
                 );
                 continue;
             }
-            out.push_str(&format!("address=/{}/{}\n", record.hostname, record.ip));
+            seen.insert(record.hostname.to_ascii_lowercase());
+            out.push_str(&Self::render_host(
+                &record.hostname,
+                record.ip.trim(),
+                config.local_domain.as_deref(),
+            ));
         }
 
         if config.use_dhcp_hostnames {
-            out.push_str(&Self::render_dhcp_hostnames(records)?);
+            for (host, ip) in Self::dhcp_hosts()? {
+                if !seen.insert(host.clone()) {
+                    continue;
+                }
+                out.push_str(&Self::render_host(
+                    &host,
+                    &ip,
+                    config.local_domain.as_deref(),
+                ));
+            }
         }
 
         out.push_str(&filter.render());
 
-        Ok(out)
-    }
+        // ---- control socket (cache stats / flush) ----
+        out.push_str("\nremote-control:\n");
+        out.push_str("    control-enable: yes\n");
+        out.push_str(&format!(
+            "    control-interface: {}\n",
+            UNBOUND_CONTROL_SOCKET
+        ));
+        out.push_str("    control-use-cert: no\n");
 
-    fn render_dhcp_hostnames(existing: &[DnsStaticRecord]) -> Result<String, String> {
-        let mut out = String::new();
-
-        let content = match fs::read_to_string(DHCP_SNAPSHOT_PATH) {
-            Ok(c) => c,
-            Err(_) => return Ok(out),
-        };
-
-        let snapshot: DhcpSnapshot = serde_json::from_str(&content)
-            .map_err(|e| format!("Failed to parse DHCP snapshot: {}", e))?;
-
-        for reservation in &snapshot.reservations {
-            let hostname = match &reservation.hostname {
-                Some(h) if !h.trim().is_empty() => h.trim(),
-                _ => continue,
-            };
-
-            if existing
-                .iter()
-                .any(|r| r.hostname.eq_ignore_ascii_case(hostname))
-            {
-                continue;
-            }
-
-            if !Self::is_safe_hostname(hostname) {
-                eprintln!(
-                    "WARNING: skipping DHCP hostname '{}' — contains invalid characters",
-                    hostname
-                );
-                continue;
-            }
-            if reservation.ip.trim().parse::<Ipv4Addr>().is_err() {
-                eprintln!(
-                    "WARNING: skipping DHCP hostname '{}' — invalid IP '{}'",
-                    hostname, reservation.ip
-                );
-                continue;
-            }
-
-            out.push_str(&format!(
-                "address=/{}/{}\n",
-                hostname.to_ascii_lowercase(),
-                reservation.ip.trim()
-            ));
+        // ---- upstream ----
+        out.push_str("\nforward-zone:\n");
+        out.push_str("    name: \".\"\n");
+        for server in &config.upstream_servers {
+            out.push_str(&format!("    forward-addr: {}\n", server));
         }
 
         Ok(out)
+    }
+
+    /// A host answers both as `name` and as `name.<local domain>`, with a reverse record.
+    fn render_host(hostname: &str, ip: &str, domain: Option<&str>) -> String {
+        let host = hostname.to_ascii_lowercase();
+        let mut out = String::new();
+
+        if let Some(domain) = domain {
+            out.push_str(&format!("    local-data: \"{}.{}. A {}\"\n", host, domain, ip));
+            out.push_str(&format!(
+                "    local-data-ptr: \"{} {}.{}.\"\n",
+                ip, host, domain
+            ));
+        }
+        out.push_str(&format!("    local-data: \"{}. A {}\"\n", host, ip));
+        if domain.is_none() {
+            out.push_str(&format!("    local-data-ptr: \"{} {}.\"\n", ip, host));
+        }
+
+        out
+    }
+
+    /// Hostnames of DHCP reservations plus the leases handed out so far.
+    /// The lease part is a snapshot taken at commit time.
+    fn dhcp_hosts() -> Result<Vec<(String, String)>, String> {
+        let mut hosts: Vec<(String, String)> = Vec::new();
+
+        if let Ok(content) = fs::read_to_string(DHCP_SNAPSHOT_PATH) {
+            let snapshot: DhcpSnapshot = serde_json::from_str(&content)
+                .map_err(|e| format!("Failed to parse DHCP snapshot: {}", e))?;
+
+            for reservation in &snapshot.reservations {
+                let hostname = match &reservation.hostname {
+                    Some(h) if !h.trim().is_empty() => h.trim(),
+                    _ => continue,
+                };
+                Self::push_host(&mut hosts, hostname, reservation.ip.trim());
+            }
+        }
+
+        match DhcpLeases::read() {
+            Ok(leases) => {
+                for lease in leases {
+                    if let Some(hostname) = lease.hostname {
+                        Self::push_host(&mut hosts, hostname.trim(), lease.ip.trim());
+                    }
+                }
+            }
+            Err(e) => eprintln!("WARNING: could not read DHCP leases for DNS: {}", e),
+        }
+
+        Ok(hosts)
+    }
+
+    fn push_host(hosts: &mut Vec<(String, String)>, hostname: &str, ip: &str) {
+        if !Self::is_safe_hostname(hostname) {
+            eprintln!(
+                "WARNING: skipping DHCP hostname '{}' — contains invalid characters",
+                hostname
+            );
+            return;
+        }
+        if ip.parse::<Ipv4Addr>().is_err() {
+            eprintln!(
+                "WARNING: skipping DHCP hostname '{}' — invalid IP '{}'",
+                hostname, ip
+            );
+            return;
+        }
+        let host = hostname.to_ascii_lowercase();
+        if hosts.iter().any(|(h, _)| *h == host) {
+            return;
+        }
+        hosts.push((host, ip.to_string()));
     }
 
     fn is_safe_hostname(value: &str) -> bool {
         !value.is_empty()
             && value.len() <= 63
-            && value
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !value.starts_with('-')
+            && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> DnsConfig {
+        DnsConfig {
+            enabled: true,
+            listen_interfaces: vec!["eth1".into()],
+            upstream_servers: vec!["1.1.1.1".into(), "8.8.8.8".into()],
+            local_domain: Some("lan".into()),
+            use_dhcp_hostnames: false,
+            cache_size_mb: 32,
+            cache_min_ttl: 60,
+            cache_max_ttl: 86_400,
+            prefetch: true,
+            serve_stale: true,
+        }
+    }
+
+    fn listen() -> Vec<ListenAddr> {
+        vec![ListenAddr {
+            ip: "192.168.10.1".parse().unwrap(),
+            network: "192.168.10.0/24".parse().unwrap(),
+        }]
+    }
+
+    #[test]
+    fn disabled_renders_only_a_comment() {
+        let mut c = config();
+        c.enabled = false;
+        let out =
+            DnsGenerator::render(&c, &[], &DnsFilterData::disabled(), &[]).unwrap();
+        assert!(!out.contains("server:"));
+    }
+
+    #[test]
+    fn listens_on_addresses_and_allows_the_lan() {
+        let out = DnsGenerator::render(
+            &config(),
+            &[],
+            &DnsFilterData::disabled(),
+            &listen(),
+        )
+        .unwrap();
+        assert!(out.contains("interface: 192.168.10.1\n"));
+        assert!(out.contains("access-control: 192.168.10.0/24 allow\n"));
+        assert!(out.contains("forward-addr: 1.1.1.1\n"));
+        assert!(out.contains("forward-addr: 8.8.8.8\n"));
+        assert!(out.contains("local-zone: \"lan.\" static\n"));
+    }
+
+    #[test]
+    fn cache_settings_are_rendered() {
+        let out = DnsGenerator::render(
+            &config(),
+            &[],
+            &DnsFilterData::disabled(),
+            &listen(),
+        )
+        .unwrap();
+        assert!(out.contains("msg-cache-size: 10m\n"));
+        assert!(out.contains("rrset-cache-size: 22m\n"));
+        assert!(out.contains("cache-min-ttl: 60\n"));
+        assert!(out.contains("cache-max-ttl: 86400\n"));
+        assert!(out.contains("prefetch: yes\n"));
+        assert!(out.contains("serve-expired: yes\n"));
+    }
+
+    #[test]
+    fn static_records_answer_short_and_full_names_with_reverse() {
+        let records = vec![DnsStaticRecord {
+            id: Some(1),
+            hostname: "nas".into(),
+            ip: "192.168.10.5".into(),
+        }];
+        let out = DnsGenerator::render(
+            &config(),
+            &records,
+            &DnsFilterData::disabled(),
+            &listen(),
+        )
+        .unwrap();
+        assert!(out.contains("local-data: \"nas.lan. A 192.168.10.5\"\n"));
+        assert!(out.contains("local-data: \"nas. A 192.168.10.5\"\n"));
+        assert!(out.contains("local-data-ptr: \"192.168.10.5 nas.lan.\"\n"));
+    }
+
+    #[test]
+    fn parses_ip_json() {
+        let raw = br#"[{"ifname":"eth1","addr_info":[
+            {"family":"inet","local":"192.168.10.1","prefixlen":24,"scope":"global"},
+            {"family":"inet","local":"169.254.1.1","prefixlen":16,"scope":"link"}]}]"#;
+        let got = DnsGenerator::parse_ip_json("eth1", raw).unwrap();
+        assert_eq!(got, listen());
+        assert!(DnsGenerator::parse_ip_json("eth1", b"[]").is_err());
     }
 }

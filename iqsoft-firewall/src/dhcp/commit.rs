@@ -1,4 +1,4 @@
-use crate::dhcp::generator::DhcpGenerator;
+use crate::dhcp::generator::{DhcpGenerator, DISABLED_MARKER};
 use crate::models::dhcp::DhcpSnapshot;
 use crate::repository::dhcp_repository::DhcpRepository;
 use crate::repository::network_config_repository::NetworkConfigRepository;
@@ -7,13 +7,20 @@ use std::{fs, path::Path, sync::Arc, time::Duration};
 use tokio::{process::Command, sync::Mutex};
 
 const HISTORY_DIR: &str = "config-history";
-const STAGED_PATH: &str = "config-history/dhcp-staged.conf";
-const CURRENT_PATH: &str = "config-history/current.dhcp.conf";
-const PREVIOUS_PATH: &str = "config-history/previous.dhcp.conf";
+const STAGED_PATH: &str = "config-history/dhcp-staged.kea.json";
+const CURRENT_PATH: &str = "config-history/current.dhcp.kea.json";
+const PREVIOUS_PATH: &str = "config-history/previous.dhcp.kea.json";
 const CURRENT_DB_PATH: &str = "config-history/current.dhcp.json";
 const PREVIOUS_DB_PATH: &str = "config-history/previous.dhcp.json";
-const DNSMASQ_CONF_PATH: &str = "/etc/iqsoft/dnsmasq.d/dhcp.conf";
-const DNSMASQ_SERVICE: &str = "dnsmasq";
+const KEA_CONF_PATH: &str = "/etc/kea/kea-dhcp4.conf";
+const KEA_SERVICE: &str = "kea-dhcp4";
+
+// Older versions served DHCP (and DNS) from dnsmasq. These are only used to hand over.
+const LEGACY_DNSMASQ_DIR_FILES: [&str; 2] = [
+    "/etc/iqsoft/dnsmasq.d/dhcp.conf",
+    "/etc/iqsoft/dnsmasq.d/dns.conf",
+];
+const LEGACY_DNSMASQ_SERVICE: &str = "dnsmasq";
 
 pub struct DhcpCommit;
 
@@ -65,19 +72,32 @@ impl DhcpCommit {
             })?;
         }
 
-        let backup = fs::read_to_string(DNSMASQ_CONF_PATH).ok();
+        let backup = fs::read_to_string(KEA_CONF_PATH).ok();
+        let handed_over = Self::stop_legacy_dnsmasq().await;
 
-        Self::write_live_config(&rendered)?;
+        if let Err(e) = Self::write_live_config(&rendered) {
+            if handed_over {
+                Self::start_legacy_dnsmasq().await;
+            }
+            return Err(e);
+        }
 
         if let Err(e) = Self::apply_service(enabled).await {
             if let Some(old) = &backup {
-                let _ = fs::write(DNSMASQ_CONF_PATH, old);
-                let _ = Self::apply_service(old.contains("dhcp-range=")).await;
+                let _ = fs::write(KEA_CONF_PATH, old);
+                let _ = Self::apply_service(!old.starts_with(DISABLED_MARKER)).await;
+            }
+            if handed_over {
+                Self::start_legacy_dnsmasq().await;
             }
             return Err(format!(
                 "Applying DHCP configuration failed, previous configuration restored: {}",
                 e
             ));
+        }
+
+        if handed_over {
+            Self::remove_legacy_dnsmasq().await;
         }
 
         if Path::new(CURRENT_PATH).exists() {
@@ -125,11 +145,25 @@ impl DhcpCommit {
             })?;
         }
 
-        Self::write_live_config(&previous_conf)?;
+        let handed_over = Self::stop_legacy_dnsmasq().await;
 
-        Self::apply_service(enabled)
-            .await
-            .map_err(|e| format!("Rollback apply failed: {}", e))?;
+        if let Err(e) = Self::write_live_config(&previous_conf) {
+            if handed_over {
+                Self::start_legacy_dnsmasq().await;
+            }
+            return Err(e);
+        }
+
+        if let Err(e) = Self::apply_service(enabled).await {
+            if handed_over {
+                Self::start_legacy_dnsmasq().await;
+            }
+            return Err(format!("Rollback apply failed: {}", e));
+        }
+
+        if handed_over {
+            Self::remove_legacy_dnsmasq().await;
+        }
 
         if let Err(e) =
             DhcpRepository::replace_all(pool, snapshot.config, snapshot.reservations).await
@@ -158,27 +192,65 @@ impl DhcpCommit {
     }
 
     fn write_live_config(content: &str) -> Result<(), String> {
-        if let Some(parent) = Path::new(DNSMASQ_CONF_PATH).parent() {
+        if let Some(parent) = Path::new(KEA_CONF_PATH).parent() {
             let _ = fs::create_dir_all(parent);
         }
-        fs::write(DNSMASQ_CONF_PATH, content).map_err(|e| {
-            format!("Failed to write {}: {}", DNSMASQ_CONF_PATH, e)
+        fs::write(KEA_CONF_PATH, content).map_err(|e| {
+            format!("Failed to write {}: {}", KEA_CONF_PATH, e)
         })
     }
 
     async fn test_config(path: &str) -> Result<(), String> {
-        let output = Command::new("dnsmasq")
-            .arg("--test")
-            .arg(format!("--conf-file={}", path))
+        let output = Command::new("kea-dhcp4")
+            .arg("-t")
+            .arg(path)
             .output()
             .await
-            .map_err(|e| format!("Could not run the DHCP service: {}", e))?;
+            .map_err(|e| format!("Could not run the DHCP service check: {}", e))?;
 
         if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+            let mut text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if text.is_empty() {
+                text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            }
+            return Err(text);
         }
 
         Ok(())
+    }
+
+    /// When this system still has the old dnsmasq setup, dnsmasq must let go of the
+    /// DHCP ports before Kea starts. Returns true when it was stopped here.
+    async fn stop_legacy_dnsmasq() -> bool {
+        if !LEGACY_DNSMASQ_DIR_FILES.iter().any(|f| Path::new(f).exists()) {
+            return false;
+        }
+        let _ = Command::new("systemctl")
+            .arg("stop")
+            .arg(LEGACY_DNSMASQ_SERVICE)
+            .output()
+            .await;
+        true
+    }
+
+    async fn start_legacy_dnsmasq() {
+        let _ = Command::new("systemctl")
+            .arg("start")
+            .arg(LEGACY_DNSMASQ_SERVICE)
+            .output()
+            .await;
+    }
+
+    /// Kea is running, so the old dnsmasq setup is removed for good.
+    async fn remove_legacy_dnsmasq() {
+        for file in LEGACY_DNSMASQ_DIR_FILES {
+            let _ = fs::remove_file(file);
+        }
+        let _ = Command::new("systemctl")
+            .arg("disable")
+            .arg(LEGACY_DNSMASQ_SERVICE)
+            .output()
+            .await;
     }
 
     async fn apply_service(enabled: bool) -> Result<(), String> {
@@ -186,7 +258,7 @@ impl DhcpCommit {
 
         let output = Command::new("systemctl")
             .arg(action)
-            .arg(DNSMASQ_SERVICE)
+            .arg(KEA_SERVICE)
             .output()
             .await
             .map_err(|e| format!("Could not run systemctl: {}", e))?;
@@ -195,7 +267,7 @@ impl DhcpCommit {
             return Err(format!(
                 "systemctl {} {} failed: {}",
                 action,
-                DNSMASQ_SERVICE,
+                KEA_SERVICE,
                 String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
@@ -206,7 +278,7 @@ impl DhcpCommit {
             let active = Command::new("systemctl")
                 .arg("is-active")
                 .arg("--quiet")
-                .arg(DNSMASQ_SERVICE)
+                .arg(KEA_SERVICE)
                 .status()
                 .await
                 .map_err(|e| format!("Could not run systemctl: {}", e))?;
@@ -214,7 +286,7 @@ impl DhcpCommit {
             if !active.success() {
                 return Err(format!(
                     "{} did not stay running after restart — check 'journalctl -u {}'",
-                    DNSMASQ_SERVICE, DNSMASQ_SERVICE
+                    KEA_SERVICE, KEA_SERVICE
                 ));
             }
         }

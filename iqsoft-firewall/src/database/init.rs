@@ -383,6 +383,17 @@ pub async fn initialize_database(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    for (column, definition) in [
+        ("cache_size_mb", "INTEGER NOT NULL DEFAULT 32"),
+        ("cache_min_ttl", "INTEGER NOT NULL DEFAULT 60"),
+        ("cache_max_ttl", "INTEGER NOT NULL DEFAULT 86400"),
+        ("prefetch", "INTEGER NOT NULL DEFAULT 1"),
+        ("serve_stale", "INTEGER NOT NULL DEFAULT 1"),
+    ] {
+        super::sdwan_schema::add_column_if_missing(pool, "dns_config", column, definition)
+            .await?;
+    }
+
     sqlx::query(
         r#"
         INSERT OR IGNORE INTO dns_config (id, enabled, listen_interfaces)

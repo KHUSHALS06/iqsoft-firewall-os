@@ -9,6 +9,13 @@ const DOH_CANARY_DOMAINS: [&str; 3] = [
     "mask-h2.icloud.com",
 ];
 
+/// Only plain host-name characters may reach the Unbound config file.
+fn is_plain_name(domain: &str) -> bool {
+    domain
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_')
+}
+
 #[derive(Debug, Clone)]
 pub struct DnsFilterData {
     pub settings: DnsFilterSettings,
@@ -70,7 +77,7 @@ impl DnsFilterData {
         let mut blocked: BTreeSet<String> = BTreeSet::new();
 
         for rule in &self.rules {
-            let Some(domain) = normalize_domain(&rule.domain) else {
+            let Some(domain) = normalize_domain(&rule.domain).filter(|d| is_plain_name(d)) else {
                 continue;
             };
             match rule.action.as_str() {
@@ -85,7 +92,7 @@ impl DnsFilterData {
         }
 
         for domain in &self.domains {
-            if let Some(domain) = normalize_domain(domain) {
+            if let Some(domain) = normalize_domain(domain).filter(|d| is_plain_name(d)) {
                 blocked.insert(domain);
             }
         }
@@ -95,10 +102,12 @@ impl DnsFilterData {
                 continue;
             }
             if sinkhole {
-                out.push_str(&format!("address=/{}/0.0.0.0\n", domain));
-                out.push_str(&format!("address=/{}/::\n", domain));
+                // "redirect" answers the domain and everything under it from the data below.
+                out.push_str(&format!("    local-zone: \"{}.\" redirect\n", domain));
+                out.push_str(&format!("    local-data: \"{}. A 0.0.0.0\"\n", domain));
+                out.push_str(&format!("    local-data: \"{}. AAAA ::\"\n", domain));
             } else {
-                out.push_str(&format!("address=/{}/\n", domain));
+                out.push_str(&format!("    local-zone: \"{}.\" always_nxdomain\n", domain));
             }
         }
 
@@ -107,12 +116,14 @@ impl DnsFilterData {
                 if allowed.contains(domain) || blocked.contains(domain) {
                     continue;
                 }
-                out.push_str(&format!("address=/{}/\n", domain));
+                out.push_str(&format!("    local-zone: \"{}.\" always_nxdomain\n", domain));
             }
         }
 
+        // The most specific zone wins, so an allowed name overrides a blocked parent
+        // and is then resolved normally (a transparent zone with no data of its own).
         for domain in &allowed {
-            out.push_str(&format!("server=/{}/#\n", domain));
+            out.push_str(&format!("    local-zone: \"{}.\" transparent\n", domain));
         }
 
         out
@@ -152,19 +163,20 @@ mod tests {
     }
 
     #[test]
-    fn nxdomain_blocks_use_an_empty_address() {
+    fn nxdomain_blocks_use_always_nxdomain() {
         let d = data("nxdomain", &["ads.example.com"], &[("*.tiktok.com", "block")]);
         let out = d.render();
-        assert!(out.contains("address=/ads.example.com/\n"));
-        assert!(out.contains("address=/tiktok.com/\n"));
+        assert!(out.contains("local-zone: \"ads.example.com.\" always_nxdomain\n"));
+        assert!(out.contains("local-zone: \"tiktok.com.\" always_nxdomain\n"));
     }
 
     #[test]
     fn sinkhole_blocks_answer_zero_addresses() {
         let d = data("sinkhole", &["ads.example.com"], &[]);
         let out = d.render();
-        assert!(out.contains("address=/ads.example.com/0.0.0.0\n"));
-        assert!(out.contains("address=/ads.example.com/::\n"));
+        assert!(out.contains("local-zone: \"ads.example.com.\" redirect\n"));
+        assert!(out.contains("local-data: \"ads.example.com. A 0.0.0.0\"\n"));
+        assert!(out.contains("local-data: \"ads.example.com. AAAA ::\"\n"));
     }
 
     #[test]
@@ -175,10 +187,10 @@ mod tests {
             &[("keep.example.org", "allow"), ("sub.example.com", "allow")],
         );
         let out = d.render();
-        assert!(out.contains("address=/example.com/\n"));
-        assert!(!out.contains("address=/keep.example.org/"));
-        assert!(out.contains("server=/keep.example.org/#\n"));
-        assert!(out.contains("server=/sub.example.com/#\n"));
+        assert!(out.contains("local-zone: \"example.com.\" always_nxdomain\n"));
+        assert!(!out.contains("\"keep.example.org.\" always_nxdomain"));
+        assert!(out.contains("local-zone: \"keep.example.org.\" transparent\n"));
+        assert!(out.contains("local-zone: \"sub.example.com.\" transparent\n"));
     }
 
     #[test]
@@ -186,9 +198,9 @@ mod tests {
         let mut d = data("sinkhole", &[], &[]);
         d.settings.enforce_dns = true;
         let out = d.render();
-        assert!(out.contains("address=/use-application-dns.net/\n"));
-        assert!(out.contains("address=/mask.icloud.com/\n"));
-        assert!(out.contains("address=/mask-h2.icloud.com/\n"));
+        assert!(out.contains("local-zone: \"use-application-dns.net.\" always_nxdomain\n"));
+        assert!(out.contains("local-zone: \"mask.icloud.com.\" always_nxdomain\n"));
+        assert!(out.contains("local-zone: \"mask-h2.icloud.com.\" always_nxdomain\n"));
     }
 
     #[test]
@@ -199,15 +211,15 @@ mod tests {
         let mut d = data("nxdomain", &[], &[("mask.icloud.com", "allow")]);
         d.settings.enforce_dns = true;
         let out = d.render();
-        assert!(!out.contains("address=/mask.icloud.com/"));
-        assert!(out.contains("server=/mask.icloud.com/#\n"));
+        assert!(!out.contains("\"mask.icloud.com.\" always_nxdomain"));
+        assert!(out.contains("local-zone: \"mask.icloud.com.\" transparent\n"));
     }
 
     #[test]
     fn duplicate_and_invalid_domains_are_dropped() {
         let d = data("nxdomain", &["a.example.com", "a.example.com", "bad domain"], &[]);
         let out = d.render();
-        assert_eq!(out.matches("address=/a.example.com/").count(), 1);
+        assert_eq!(out.matches("\"a.example.com.\"").count(), 1);
         assert!(!out.contains("bad domain"));
     }
 }

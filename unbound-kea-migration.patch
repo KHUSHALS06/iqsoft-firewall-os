@@ -1,0 +1,1825 @@
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' iqsoft-firewall/src/api/dns.rs iqsoft-firewall/src/api/dns.rs
+--- iqsoft-firewall/src/api/dns.rs	2026-11-29 15:57:33.000000000 +0000
++++ iqsoft-firewall/src/api/dns.rs	2026-12-11 07:05:16.121335773 +0000
+@@ -7,7 +7,7 @@
+ use serde_json::json;
+ use crate::{
+     app_state::AppState,
+-    dns::{commit::DnsCommit, filter::DnsFilterData, generator::DnsGenerator},
++    dns::{cache::DnsCache, commit::DnsCommit, filter::DnsFilterData, generator::DnsGenerator},
+     models::dns::{DnsConfig, DnsStaticRecord},
+     repository::dns_repository::DnsRepository,
+     services::dns_service::DnsService,
+@@ -104,7 +104,12 @@
+         }
+     };
+ 
+-    match DnsGenerator::render(&config, &records, &filter) {
++    let listen = match DnsGenerator::resolve_listen(&config) {
++        Ok(l) => l,
++        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
++    };
++
++    match DnsGenerator::render(&config, &records, &filter, &listen) {
+         Ok(rendered) => (StatusCode::OK, Json(json!({ "config": rendered }))),
+         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+     }
+@@ -128,6 +133,26 @@
+         Ok(message) => (
+             StatusCode::OK,
+             Json(json!({ "status": "ok", "message": message })),
++        ),
++        Err(e) => (
++            StatusCode::BAD_REQUEST,
++            Json(json!({ "status": "error", "message": e })),
++        ),
++    }
++}
++
++pub async fn cache_stats() -> impl IntoResponse {
++    match DnsCache::stats().await {
++        Ok(stats) => (StatusCode::OK, Json(json!(stats))),
++        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
++    }
++}
++
++pub async fn flush_cache() -> impl IntoResponse {
++    match DnsCache::flush().await {
++        Ok(message) => (
++            StatusCode::OK,
++            Json(json!({ "status": "ok", "message": message })),
+         ),
+         Err(e) => (
+             StatusCode::BAD_REQUEST,
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' iqsoft-firewall/src/api/dnsfilter.rs iqsoft-firewall/src/api/dnsfilter.rs
+--- iqsoft-firewall/src/api/dnsfilter.rs	2026-11-29 15:57:33.000000000 +0000
++++ iqsoft-firewall/src/api/dnsfilter.rs	2026-12-11 07:05:16.122630261 +0000
+@@ -23,7 +23,7 @@
+ }
+ 
+ 
+-/// Writes the saved DNS filter into the live dnsmasq config and restarts it,
++/// Writes the saved DNS filter into the live Unbound config and restarts it,
+ /// exactly like "Apply" on the DNS server page. The change is already stored
+ /// in the database at this point, so a failure here is reported to the caller
+ /// (applied = false) instead of failing the whole request.
+@@ -31,7 +31,7 @@
+     match DnsCommit::commit(&state.db, &state.commit_lock).await {
+         Ok(message) => json!({ "applied": true, "apply_message": message }),
+         Err(e) => {
+-            eprintln!("ERROR: DNS filter saved but not applied to dnsmasq: {}", e);
++            eprintln!("ERROR: DNS filter saved but not applied to Unbound: {}", e);
+             json!({ "applied": false, "apply_error": e })
+         }
+     }
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' iqsoft-firewall/src/database/init.rs iqsoft-firewall/src/database/init.rs
+--- iqsoft-firewall/src/database/init.rs	2026-11-29 15:57:33.000000000 +0000
++++ iqsoft-firewall/src/database/init.rs	2026-12-11 07:03:27.589297687 +0000
+@@ -383,6 +383,17 @@
+     .execute(pool)
+     .await?;
+ 
++    for (column, definition) in [
++        ("cache_size_mb", "INTEGER NOT NULL DEFAULT 32"),
++        ("cache_min_ttl", "INTEGER NOT NULL DEFAULT 60"),
++        ("cache_max_ttl", "INTEGER NOT NULL DEFAULT 86400"),
++        ("prefetch", "INTEGER NOT NULL DEFAULT 1"),
++        ("serve_stale", "INTEGER NOT NULL DEFAULT 1"),
++    ] {
++        super::sdwan_schema::add_column_if_missing(pool, "dns_config", column, definition)
++            .await?;
++    }
++
+     sqlx::query(
+         r#"
+         INSERT OR IGNORE INTO dns_config (id, enabled, listen_interfaces)
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' iqsoft-firewall/src/dhcp/commit.rs iqsoft-firewall/src/dhcp/commit.rs
+--- iqsoft-firewall/src/dhcp/commit.rs	2026-11-29 15:57:33.000000000 +0000
++++ iqsoft-firewall/src/dhcp/commit.rs	2026-12-11 08:27:03.922201021 +0000
+@@ -1,4 +1,4 @@
+-use crate::dhcp::generator::DhcpGenerator;
++use crate::dhcp::generator::{DhcpGenerator, DISABLED_MARKER};
+ use crate::models::dhcp::DhcpSnapshot;
+ use crate::repository::dhcp_repository::DhcpRepository;
+ use crate::repository::network_config_repository::NetworkConfigRepository;
+@@ -7,13 +7,20 @@
+ use tokio::{process::Command, sync::Mutex};
+ 
+ const HISTORY_DIR: &str = "config-history";
+-const STAGED_PATH: &str = "config-history/dhcp-staged.conf";
+-const CURRENT_PATH: &str = "config-history/current.dhcp.conf";
+-const PREVIOUS_PATH: &str = "config-history/previous.dhcp.conf";
++const STAGED_PATH: &str = "config-history/dhcp-staged.kea.json";
++const CURRENT_PATH: &str = "config-history/current.dhcp.kea.json";
++const PREVIOUS_PATH: &str = "config-history/previous.dhcp.kea.json";
+ const CURRENT_DB_PATH: &str = "config-history/current.dhcp.json";
+ const PREVIOUS_DB_PATH: &str = "config-history/previous.dhcp.json";
+-const DNSMASQ_CONF_PATH: &str = "/etc/iqsoft/dnsmasq.d/dhcp.conf";
+-const DNSMASQ_SERVICE: &str = "dnsmasq";
++const KEA_CONF_PATH: &str = "/etc/kea/kea-dhcp4.conf";
++const KEA_SERVICE: &str = "kea-dhcp4-server";
++
++// Older versions served DHCP (and DNS) from dnsmasq. These are only used to hand over.
++const LEGACY_DNSMASQ_DIR_FILES: [&str; 2] = [
++    "/etc/iqsoft/dnsmasq.d/dhcp.conf",
++    "/etc/iqsoft/dnsmasq.d/dns.conf",
++];
++const LEGACY_DNSMASQ_SERVICE: &str = "dnsmasq";
+ 
+ pub struct DhcpCommit;
+ 
+@@ -65,14 +72,23 @@
+             })?;
+         }
+ 
+-        let backup = fs::read_to_string(DNSMASQ_CONF_PATH).ok();
++        let backup = fs::read_to_string(KEA_CONF_PATH).ok();
++        let handed_over = Self::stop_legacy_dnsmasq().await;
+ 
+-        Self::write_live_config(&rendered)?;
++        if let Err(e) = Self::write_live_config(&rendered) {
++            if handed_over {
++                Self::start_legacy_dnsmasq().await;
++            }
++            return Err(e);
++        }
+ 
+         if let Err(e) = Self::apply_service(enabled).await {
+             if let Some(old) = &backup {
+-                let _ = fs::write(DNSMASQ_CONF_PATH, old);
+-                let _ = Self::apply_service(old.contains("dhcp-range=")).await;
++                let _ = fs::write(KEA_CONF_PATH, old);
++                let _ = Self::apply_service(!old.starts_with(DISABLED_MARKER)).await;
++            }
++            if handed_over {
++                Self::start_legacy_dnsmasq().await;
+             }
+             return Err(format!(
+                 "Applying DHCP configuration failed, previous configuration restored: {}",
+@@ -80,6 +96,10 @@
+             ));
+         }
+ 
++        if handed_over {
++            Self::remove_legacy_dnsmasq().await;
++        }
++
+         if Path::new(CURRENT_PATH).exists() {
+             fs::copy(CURRENT_PATH, PREVIOUS_PATH).map_err(|e| e.to_string())?;
+         }
+@@ -125,11 +145,25 @@
+             })?;
+         }
+ 
+-        Self::write_live_config(&previous_conf)?;
++        let handed_over = Self::stop_legacy_dnsmasq().await;
+ 
+-        Self::apply_service(enabled)
+-            .await
+-            .map_err(|e| format!("Rollback apply failed: {}", e))?;
++        if let Err(e) = Self::write_live_config(&previous_conf) {
++            if handed_over {
++                Self::start_legacy_dnsmasq().await;
++            }
++            return Err(e);
++        }
++
++        if let Err(e) = Self::apply_service(enabled).await {
++            if handed_over {
++                Self::start_legacy_dnsmasq().await;
++            }
++            return Err(format!("Rollback apply failed: {}", e));
++        }
++
++        if handed_over {
++            Self::remove_legacy_dnsmasq().await;
++        }
+ 
+         if let Err(e) =
+             DhcpRepository::replace_all(pool, snapshot.config, snapshot.reservations).await
+@@ -158,35 +192,73 @@
+     }
+ 
+     fn write_live_config(content: &str) -> Result<(), String> {
+-        if let Some(parent) = Path::new(DNSMASQ_CONF_PATH).parent() {
++        if let Some(parent) = Path::new(KEA_CONF_PATH).parent() {
+             let _ = fs::create_dir_all(parent);
+         }
+-        fs::write(DNSMASQ_CONF_PATH, content).map_err(|e| {
+-            format!("Failed to write {}: {}", DNSMASQ_CONF_PATH, e)
++        fs::write(KEA_CONF_PATH, content).map_err(|e| {
++            format!("Failed to write {}: {}", KEA_CONF_PATH, e)
+         })
+     }
+ 
+     async fn test_config(path: &str) -> Result<(), String> {
+-        let output = Command::new("dnsmasq")
+-            .arg("--test")
+-            .arg(format!("--conf-file={}", path))
++        let output = Command::new("kea-dhcp4")
++            .arg("-t")
++            .arg(path)
+             .output()
+             .await
+-            .map_err(|e| format!("Could not run the DHCP service: {}", e))?;
++            .map_err(|e| format!("Could not run the DHCP service check: {}", e))?;
+ 
+         if !output.status.success() {
+-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
++            let mut text = String::from_utf8_lossy(&output.stderr).trim().to_string();
++            if text.is_empty() {
++                text = String::from_utf8_lossy(&output.stdout).trim().to_string();
++            }
++            return Err(text);
+         }
+ 
+         Ok(())
+     }
+ 
++    /// When this system still has the old dnsmasq setup, dnsmasq must let go of the
++    /// DHCP ports before Kea starts. Returns true when it was stopped here.
++    async fn stop_legacy_dnsmasq() -> bool {
++        if !LEGACY_DNSMASQ_DIR_FILES.iter().any(|f| Path::new(f).exists()) {
++            return false;
++        }
++        let _ = Command::new("systemctl")
++            .arg("stop")
++            .arg(LEGACY_DNSMASQ_SERVICE)
++            .output()
++            .await;
++        true
++    }
++
++    async fn start_legacy_dnsmasq() {
++        let _ = Command::new("systemctl")
++            .arg("start")
++            .arg(LEGACY_DNSMASQ_SERVICE)
++            .output()
++            .await;
++    }
++
++    /// Kea is running, so the old dnsmasq setup is removed for good.
++    async fn remove_legacy_dnsmasq() {
++        for file in LEGACY_DNSMASQ_DIR_FILES {
++            let _ = fs::remove_file(file);
++        }
++        let _ = Command::new("systemctl")
++            .arg("disable")
++            .arg(LEGACY_DNSMASQ_SERVICE)
++            .output()
++            .await;
++    }
++
+     async fn apply_service(enabled: bool) -> Result<(), String> {
+         let action = if enabled { "restart" } else { "stop" };
+ 
+         let output = Command::new("systemctl")
+             .arg(action)
+-            .arg(DNSMASQ_SERVICE)
++            .arg(KEA_SERVICE)
+             .output()
+             .await
+             .map_err(|e| format!("Could not run systemctl: {}", e))?;
+@@ -195,7 +267,7 @@
+             return Err(format!(
+                 "systemctl {} {} failed: {}",
+                 action,
+-                DNSMASQ_SERVICE,
++                KEA_SERVICE,
+                 String::from_utf8_lossy(&output.stderr).trim()
+             ));
+         }
+@@ -206,7 +278,7 @@
+             let active = Command::new("systemctl")
+                 .arg("is-active")
+                 .arg("--quiet")
+-                .arg(DNSMASQ_SERVICE)
++                .arg(KEA_SERVICE)
+                 .status()
+                 .await
+                 .map_err(|e| format!("Could not run systemctl: {}", e))?;
+@@ -214,7 +286,7 @@
+             if !active.success() {
+                 return Err(format!(
+                     "{} did not stay running after restart — check 'journalctl -u {}'",
+-                    DNSMASQ_SERVICE, DNSMASQ_SERVICE
++                    KEA_SERVICE, KEA_SERVICE
+                 ));
+             }
+         }
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' iqsoft-firewall/src/dhcp/generator.rs iqsoft-firewall/src/dhcp/generator.rs
+--- iqsoft-firewall/src/dhcp/generator.rs	2026-11-29 15:57:33.000000000 +0000
++++ iqsoft-firewall/src/dhcp/generator.rs	2026-12-11 17:09:45.462339412 +0000
+@@ -1,8 +1,14 @@
+ use crate::models::dhcp::{DhcpConfig, DhcpReservation};
+ use crate::services::dhcp_service::DhcpService;
+ use ipnet::Ipv4Net;
++use serde_json::{json, Value};
+ 
+-pub const LEASE_FILE_PATH: &str = "/var/lib/misc/dnsmasq.leases";
++/// Where Kea keeps its leases (a CSV file it appends to). Kea only accepts lease
++/// files inside its own data directory, so this stays under /var/lib/kea.
++pub const LEASE_FILE_PATH: &str = "/var/lib/kea/kea-leases4.csv";
++
++/// Marker on the first line of the file written while DHCP is switched off.
++pub const DISABLED_MARKER: &str = "# iqsoft-disabled";
+ 
+ pub struct DhcpGenerator;
+ 
+@@ -11,14 +17,11 @@
+         config: &DhcpConfig,
+         reservations: &[DhcpReservation],
+     ) -> Result<String, String> {
+-        let mut out = String::new();
+-
+-        // The DNS file (dns.conf) is the only place that sets "port", because dnsmasq
+-        // refuses a single-value option that appears in more than one file.
+-        out.push_str("bind-interfaces\n");
+-
+         if !config.enabled {
+-            return Ok(out);
++            return Ok(format!(
++                "{}\n{{ \"Dhcp4\": {{ \"interfaces-config\": {{ \"interfaces\": [] }}, \"subnet4\": [] }} }}\n",
++                DISABLED_MARKER
++            ));
+         }
+ 
+         DhcpService::validate_config(config)?;
+@@ -29,37 +32,25 @@
+             .parse()
+             .map_err(|_| format!("Invalid subnet: '{}'", config.subnet))?;
+ 
+-        out.push_str(&format!("interface={}\n", config.interface_name.trim()));
+-        out.push_str("dhcp-authoritative\n");
+-        out.push_str(&format!("dhcp-leasefile={}\n", LEASE_FILE_PATH));
+-        out.push_str(&format!(
+-            "dhcp-range={},{},{},{}\n",
+-            config.range_start.trim(),
+-            config.range_end.trim(),
+-            subnet.netmask(),
+-            config.lease_time_seconds
+-        ));
++        let mut options: Vec<Value> = Vec::new();
+ 
+         if let Some(gateway) = &config.gateway {
+-            out.push_str(&format!(
+-                "dhcp-option=option:router,{}\n",
+-                gateway.trim()
+-            ));
++            if !gateway.trim().is_empty() {
++                options.push(json!({ "name": "routers", "data": gateway.trim() }));
++            }
+         }
+ 
+         let dns: Vec<&str> = config.dns_servers.iter().map(|d| d.trim()).collect();
+-        out.push_str(&format!(
+-            "dhcp-option=option:dns-server,{}\n",
+-            dns.join(",")
+-        ));
++        options.push(json!({ "name": "domain-name-servers", "data": dns.join(", ") }));
+ 
+         if let Some(domain) = &config.domain {
+-            out.push_str(&format!(
+-                "dhcp-option=option:domain-name,{}\n",
+-                domain
+-            ));
++            if !domain.trim().is_empty() {
++                options.push(json!({ "name": "domain-name", "data": domain.trim() }));
++            }
+         }
+ 
++        let mut hosts: Vec<Value> = Vec::new();
++
+         for reservation in reservations {
+             if let Err(e) = DhcpService::validate_reservation(reservation, config) {
+                 eprintln!(
+@@ -74,25 +65,116 @@
+                 Err(_) => continue,
+             };
+ 
+-            match &reservation.hostname {
+-                Some(hostname) if !hostname.trim().is_empty() => {
+-                    out.push_str(&format!(
+-                        "dhcp-host={},{},{}\n",
+-                        mac,
+-                        reservation.ip.trim(),
+-                        hostname.trim()
+-                    ));
+-                }
+-                _ => {
+-                    out.push_str(&format!(
+-                        "dhcp-host={},{}\n",
+-                        mac,
+-                        reservation.ip.trim()
+-                    ));
++            let mut host = json!({
++                "hw-address": mac,
++                "ip-address": reservation.ip.trim(),
++            });
++
++            if let Some(hostname) = &reservation.hostname {
++                if !hostname.trim().is_empty() {
++                    host["hostname"] = json!(hostname.trim());
+                 }
+             }
++
++            hosts.push(host);
+         }
+ 
+-        Ok(out)
++        let doc = json!({
++            "Dhcp4": {
++                "interfaces-config": {
++                    "interfaces": [config.interface_name.trim()]
++                },
++                "lease-database": {
++                    "type": "memfile",
++                    "persist": true,
++                    "name": LEASE_FILE_PATH,
++                    "lfc-interval": 3600
++                },
++                "authoritative": true,
++                "valid-lifetime": config.lease_time_seconds,
++                "subnet4": [{
++                    "id": 1,
++                    "subnet": subnet.trunc().to_string(),
++                    "interface": config.interface_name.trim(),
++                    "pools": [{
++                        "pool": format!("{} - {}", config.range_start.trim(), config.range_end.trim())
++                    }],
++                    "option-data": options,
++                    "reservations": hosts
++                }],
++                "loggers": [{
++                    "name": "kea-dhcp4",
++                    "output_options": [{ "output": "stdout" }],
++                    "severity": "INFO"
++                }]
++            }
++        });
++
++        serde_json::to_string_pretty(&doc)
++            .map(|s| s + "\n")
++            .map_err(|e| e.to_string())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn config() -> DhcpConfig {
++        DhcpConfig {
++            enabled: true,
++            interface_name: "eth3".into(),
++            subnet: "192.168.1.0/24".into(),
++            range_start: "192.168.1.100".into(),
++            range_end: "192.168.1.200".into(),
++            gateway: Some("192.168.1.6".into()),
++            dns_servers: vec!["192.168.1.6".into()],
++            lease_time_seconds: 86_400,
++            domain: Some("lan".into()),
++        }
++    }
++
++    #[test]
++    fn disabled_writes_an_empty_server() {
++        let mut c = config();
++        c.enabled = false;
++        let out = DhcpGenerator::render(&c, &[]).unwrap();
++        assert!(out.starts_with(DISABLED_MARKER));
++        assert!(out.contains("\"subnet4\": []"));
++    }
++
++    #[test]
++    fn renders_pool_options_and_reservations() {
++        let res = vec![DhcpReservation {
++            id: Some(1),
++            mac: "AA-BB-CC-DD-EE-01".into(),
++            ip: "192.168.1.50".into(),
++            hostname: Some("printer".into()),
++        }];
++        let out = DhcpGenerator::render(&config(), &res).unwrap();
++        let v: Value = serde_json::from_str(&out).unwrap();
++        let s = &v["Dhcp4"]["subnet4"][0];
++        assert_eq!(v["Dhcp4"]["interfaces-config"]["interfaces"][0], "eth3");
++        assert_eq!(s["subnet"], "192.168.1.0/24");
++        assert_eq!(s["pools"][0]["pool"], "192.168.1.100 - 192.168.1.200");
++        assert_eq!(v["Dhcp4"]["valid-lifetime"], 86_400);
++        assert_eq!(s["option-data"][0]["name"], "routers");
++        assert_eq!(s["option-data"][1]["data"], "192.168.1.6");
++        assert_eq!(s["option-data"][2]["name"], "domain-name");
++        assert_eq!(s["reservations"][0]["ip-address"], "192.168.1.50");
++        assert_eq!(s["reservations"][0]["hostname"], "printer");
++    }
++
++    #[test]
++    fn reservation_outside_the_subnet_is_skipped() {
++        let res = vec![DhcpReservation {
++            id: None,
++            mac: "aa:bb:cc:dd:ee:02".into(),
++            ip: "10.9.9.9".into(),
++            hostname: None,
++        }];
++        let out = DhcpGenerator::render(&config(), &res).unwrap();
++        let v: Value = serde_json::from_str(&out).unwrap();
++        assert_eq!(v["Dhcp4"]["subnet4"][0]["reservations"].as_array().unwrap().len(), 0);
+     }
+ }
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' iqsoft-firewall/src/dhcp/leases.rs iqsoft-firewall/src/dhcp/leases.rs
+--- iqsoft-firewall/src/dhcp/leases.rs	2026-11-29 15:57:33.000000000 +0000
++++ iqsoft-firewall/src/dhcp/leases.rs	2026-12-11 08:26:40.936369011 +0000
+@@ -1,7 +1,9 @@
+ use crate::dhcp::generator::LEASE_FILE_PATH;
+ use crate::models::dhcp::DhcpLease;
++use std::collections::HashMap;
+ use std::fs;
+ use std::io::ErrorKind;
++use std::time::{SystemTime, UNIX_EPOCH};
+ 
+ pub struct DhcpLeases;
+ 
+@@ -15,33 +17,90 @@
+     }
+ 
+     pub fn parse(content: &str) -> Vec<DhcpLease> {
+-        let mut leases = Vec::new();
++        let now = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .map(|d| d.as_secs() as i64)
++            .unwrap_or(0);
++        Self::parse_at(content, now)
++    }
+ 
+-        for line in content.lines() {
+-            let fields: Vec<&str> = line.split_whitespace().collect();
+-            if fields.len() < 4 {
++    /// Kea appends a new line every time a lease changes, so the last line for an
++    /// address is the current one. Only leases that are still valid are returned.
++    /// Columns: address,hwaddr,client_id,valid_lifetime,expire,subnet_id,
++    /// fqdn_fwd,fqdn_rev,hostname,state,...
++    pub fn parse_at(content: &str, now: i64) -> Vec<DhcpLease> {
++        let mut latest: HashMap<&str, (usize, Vec<&str>)> = HashMap::new();
++
++        for (index, line) in content.lines().enumerate() {
++            let fields: Vec<&str> = line.split(',').collect();
++            if fields.len() < 10 || fields[0] == "address" {
+                 continue;
+             }
++            latest.insert(fields[0], (index, fields));
++        }
++
++        let mut ordered: Vec<(usize, Vec<&str>)> = latest.into_values().collect();
++        ordered.sort_by_key(|(index, _)| *index);
+ 
+-            let expires = match fields[0].parse::<i64>() {
++        let mut leases = Vec::new();
++
++        for (_, fields) in ordered {
++            let expires = match fields[4].trim().parse::<i64>() {
+                 Ok(v) => v,
+                 Err(_) => continue,
+             };
++            if fields[9].trim() != "0" || expires <= now {
++                continue;
++            }
+ 
+-            let hostname = if fields[3] == "*" {
+-                None
+-            } else {
+-                Some(fields[3].to_string())
+-            };
++            // Clients may send a full name such as "laptop.lan."; keep the host part.
++            let host = fields[8]
++                .trim()
++                .trim_end_matches('.')
++                .split('.')
++                .next()
++                .unwrap_or("")
++                .to_string();
+ 
+             leases.push(DhcpLease {
+                 expires,
+                 mac: fields[1].to_string(),
+-                ip: fields[2].to_string(),
+-                hostname,
++                ip: fields[0].to_string(),
++                hostname: if host.is_empty() { None } else { Some(host) },
+             });
+         }
+ 
+         leases
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const HEADER: &str = "address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,fqdn_rev,hostname,state,user_context,pool_id\n";
++
++    #[test]
++    fn keeps_only_the_latest_valid_lease_per_address() {
++        let content = format!(
++            "{}192.168.1.100,aa:bb:cc:dd:ee:01,,3600,1000,1,0,0,old,0,,0\n\
++             192.168.1.100,aa:bb:cc:dd:ee:01,,3600,5000,1,0,0,laptop.lan.,0,,0\n\
++             192.168.1.101,aa:bb:cc:dd:ee:02,,3600,5000,1,0,0,,0,,0\n\
++             192.168.1.102,aa:bb:cc:dd:ee:03,,3600,900,1,0,0,gone,0,,0\n\
++             192.168.1.103,aa:bb:cc:dd:ee:04,,3600,5000,1,0,0,bad,1,,0\n",
++            HEADER
++        );
++        let leases = DhcpLeases::parse_at(&content, 2000);
++        assert_eq!(leases.len(), 2);
++        assert_eq!(leases[0].ip, "192.168.1.100");
++        assert_eq!(leases[0].hostname.as_deref(), Some("laptop"));
++        assert_eq!(leases[0].expires, 5000);
++        assert_eq!(leases[1].hostname, None);
++    }
++
++    #[test]
++    fn empty_or_header_only_file_has_no_leases() {
++        assert!(DhcpLeases::parse_at("", 0).is_empty());
++        assert!(DhcpLeases::parse_at(HEADER, 0).is_empty());
++    }
++}
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' iqsoft-firewall/src/dns/cache.rs iqsoft-firewall/src/dns/cache.rs
+--- iqsoft-firewall/src/dns/cache.rs	1970-01-01 00:00:00.000000000 +0000
++++ iqsoft-firewall/src/dns/cache.rs	2026-12-11 07:05:16.120255538 +0000
+@@ -0,0 +1,110 @@
++use crate::dns::generator::{UNBOUND_CONF_PATH, UNBOUND_CONTROL_SOCKET};
++use serde::Serialize;
++use std::collections::HashMap;
++use tokio::process::Command;
++
++#[derive(Debug, Serialize, Default, PartialEq)]
++pub struct CacheStats {
++    pub queries: u64,
++    pub cache_hits: u64,
++    pub cache_misses: u64,
++    pub prefetched: u64,
++    pub expired_served: u64,
++    /// Share of queries answered from the cache, 0 to 100.
++    pub hit_ratio: f64,
++    pub cached_messages: u64,
++    pub cached_rrsets: u64,
++    pub cache_memory_bytes: u64,
++}
++
++pub struct DnsCache;
++
++impl DnsCache {
++    pub async fn stats() -> Result<CacheStats, String> {
++        let text = Self::control(&["stats_noreset"]).await?;
++        Ok(Self::parse_stats(&text))
++    }
++
++    pub async fn flush() -> Result<String, String> {
++        Self::control(&["flush_zone", "."]).await?;
++        Ok("DNS cache cleared".into())
++    }
++
++    pub fn parse_stats(text: &str) -> CacheStats {
++        let map: HashMap<&str, &str> = text
++            .lines()
++            .filter_map(|l| l.split_once('='))
++            .collect();
++        let num = |k: &str| -> u64 {
++            map.get(k)
++                .and_then(|v| v.trim().parse::<f64>().ok())
++                .map(|v| v as u64)
++                .unwrap_or(0)
++        };
++
++        let queries = num("total.num.queries");
++        let hits = num("total.num.cachehits");
++        let ratio = if queries > 0 {
++            ((hits as f64 / queries as f64) * 1000.0).round() / 10.0
++        } else {
++            0.0
++        };
++
++        CacheStats {
++            queries,
++            cache_hits: hits,
++            cache_misses: num("total.num.cachemiss"),
++            prefetched: num("total.num.prefetch"),
++            expired_served: num("total.num.expired"),
++            hit_ratio: ratio,
++            cached_messages: num("msg.cache.count"),
++            cached_rrsets: num("rrset.cache.count"),
++            cache_memory_bytes: num("mem.cache.message") + num("mem.cache.rrset"),
++        }
++    }
++
++    async fn control(args: &[&str]) -> Result<String, String> {
++        let output = Command::new("unbound-control")
++            .arg("-c")
++            .arg(UNBOUND_CONF_PATH)
++            .arg("-s")
++            .arg(UNBOUND_CONTROL_SOCKET)
++            .args(args)
++            .output()
++            .await
++            .map_err(|e| format!("Could not run unbound-control: {}", e))?;
++
++        if !output.status.success() {
++            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
++            return Err(if err.is_empty() {
++                "The DNS server is not running".to_string()
++            } else {
++                err
++            });
++        }
++
++        Ok(String::from_utf8_lossy(&output.stdout).to_string())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parses_unbound_stats() {
++        let s = DnsCache::parse_stats(
++            "total.num.queries=200\ntotal.num.cachehits=150\ntotal.num.cachemiss=50\n\
++             total.num.prefetch=3\ntotal.num.expired=1\nmsg.cache.count=40\n\
++             rrset.cache.count=80\nmem.cache.message=1000\nmem.cache.rrset=2000\n",
++        );
++        assert_eq!(s.queries, 200);
++        assert_eq!(s.hit_ratio, 75.0);
++        assert_eq!(s.cache_memory_bytes, 3000);
++    }
++
++    #[test]
++    fn no_queries_means_zero_ratio() {
++        assert_eq!(DnsCache::parse_stats("").hit_ratio, 0.0);
++    }
++}
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' iqsoft-firewall/src/dns/commit.rs iqsoft-firewall/src/dns/commit.rs
+--- iqsoft-firewall/src/dns/commit.rs	2026-11-29 15:57:33.000000000 +0000
++++ iqsoft-firewall/src/dns/commit.rs	2026-12-11 17:10:53.791329370 +0000
+@@ -1,5 +1,5 @@
+ use crate::dns::filter::DnsFilterData;
+-use crate::dns::generator::DnsGenerator;
++use crate::dns::generator::{DnsGenerator, UNBOUND_CONF_PATH};
+ use crate::models::dns::DnsSnapshot;
+ use crate::repository::dns_repository::DnsRepository;
+ use sqlx::SqlitePool;
+@@ -12,7 +12,12 @@
+ const PREVIOUS_PATH: &str = "config-history/previous.dns.conf";
+ const CURRENT_DB_PATH: &str = "config-history/current.dns.json";
+ const PREVIOUS_DB_PATH: &str = "config-history/previous.dns.json";
+-const DNSMASQ_CONF_PATH: &str = "/etc/iqsoft/dnsmasq.d/dns.conf";
++const DNS_SERVICE: &str = "unbound";
++
++// Older versions served DNS (and DHCP) from dnsmasq. Until DHCP has been committed
++// to Kea, dnsmasq may still be running DHCP, so these are only used to free port 53.
++const LEGACY_DNSMASQ_DNS_CONF: &str = "/etc/iqsoft/dnsmasq.d/dns.conf";
++const DNSMASQ_DHCP_CONF: &str = "/etc/iqsoft/dnsmasq.d/dhcp.conf";
+ const DNSMASQ_SERVICE: &str = "dnsmasq";
+ 
+ pub struct DnsCommit;
+@@ -41,7 +46,8 @@
+ 
+         let filter = DnsFilterData::load(pool).await?;
+ 
+-        let rendered = DnsGenerator::render(&config, &records, &filter)?;
++        let listen = DnsGenerator::resolve_listen(&config)?;
++        let rendered = DnsGenerator::render(&config, &records, &filter, &listen)?;
+         let enabled = config.enabled;
+ 
+         let snapshot = DnsSnapshot { config, records };
+@@ -56,14 +62,18 @@
+             })?;
+         }
+ 
+-        let backup = fs::read_to_string(DNSMASQ_CONF_PATH).ok();
++        if enabled {
++            Self::retire_dnsmasq_dns().await;
++        }
++
++        let backup = fs::read_to_string(UNBOUND_CONF_PATH).ok();
+ 
+         Self::write_live_config(&rendered)?;
+ 
+-        if let Err(e) = Self::apply_service().await {
++        if let Err(e) = Self::apply_service(enabled).await {
+             if let Some(old) = &backup {
+-                let _ = fs::write(DNSMASQ_CONF_PATH, old);
+-                let _ = Self::apply_service().await;
++                let _ = fs::write(UNBOUND_CONF_PATH, old);
++                let _ = Self::apply_service(old.contains("forward-zone:")).await;
+             }
+             return Err(format!(
+                 "Applying DNS configuration failed, previous configuration restored: {}",
+@@ -116,9 +126,13 @@
+             })?;
+         }
+ 
++        if enabled {
++            Self::retire_dnsmasq_dns().await;
++        }
++
+         Self::write_live_config(&previous_conf)?;
+ 
+-        Self::apply_service()
++        Self::apply_service(enabled)
+             .await
+             .map_err(|e| format!("Rollback apply failed: {}", e))?;
+ 
+@@ -149,60 +163,103 @@
+     }
+ 
+     fn write_live_config(content: &str) -> Result<(), String> {
+-        if let Some(parent) = Path::new(DNSMASQ_CONF_PATH).parent() {
++        if let Some(parent) = Path::new(UNBOUND_CONF_PATH).parent() {
+             let _ = fs::create_dir_all(parent);
+         }
+-        fs::write(DNSMASQ_CONF_PATH, content).map_err(|e| {
+-            format!("Failed to write {}: {}", DNSMASQ_CONF_PATH, e)
++        fs::write(UNBOUND_CONF_PATH, content).map_err(|e| {
++            format!("Failed to write {}: {}", UNBOUND_CONF_PATH, e)
+         })
+     }
+ 
+     async fn test_config(path: &str) -> Result<(), String> {
+-        let output = Command::new("dnsmasq")
+-            .arg("--test")
+-            .arg(format!("--conf-file={}", path))
++        let output = Command::new("unbound-checkconf")
++            .arg(path)
+             .output()
+             .await
+-            .map_err(|e| format!("Could not run the DNS service: {}", e))?;
++            .map_err(|e| format!("Could not run the DNS service check: {}", e))?;
+ 
+         if !output.status.success() {
+-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
++            let mut text = String::from_utf8_lossy(&output.stderr).trim().to_string();
++            if text.is_empty() {
++                text = String::from_utf8_lossy(&output.stdout).trim().to_string();
++            }
++            return Err(text);
+         }
+ 
+         Ok(())
+     }
+ 
+-    async fn apply_service() -> Result<(), String> {
+-        let output = Command::new("systemctl")
+-            .arg("restart")
++    /// Hands port 53 over from dnsmasq. Before Unbound, dnsmasq answered DNS from its
++    /// own dns.conf; leaving that file behind (or an older dhcp.conf without
++    /// "port=0") would make dnsmasq keep port 53 and Unbound fail to start.
++    async fn retire_dnsmasq_dns() {
++        if !Path::new(LEGACY_DNSMASQ_DNS_CONF).exists() {
++            return;
++        }
++
++        let _ = fs::remove_file(LEGACY_DNSMASQ_DNS_CONF);
++
++        let dhcp_conf = fs::read_to_string(DNSMASQ_DHCP_CONF).unwrap_or_default();
++        if !dhcp_conf.lines().any(|l| l.trim() == "port=0") {
++            let fixed = if dhcp_conf.is_empty() {
++                "port=0\nbind-interfaces\n".to_string()
++            } else {
++                format!("port=0\n{}", dhcp_conf)
++            };
++            if let Some(parent) = Path::new(DNSMASQ_DHCP_CONF).parent() {
++                let _ = fs::create_dir_all(parent);
++            }
++            let _ = fs::write(DNSMASQ_DHCP_CONF, fixed);
++        }
++
++        let still_needed = fs::read_to_string(DNSMASQ_DHCP_CONF)
++            .map(|c| c.contains("dhcp-range="))
++            .unwrap_or(false);
++        let action = if still_needed { "try-restart" } else { "stop" };
++
++        let _ = Command::new("systemctl")
++            .arg(action)
+             .arg(DNSMASQ_SERVICE)
+             .output()
++            .await;
++    }
++
++    async fn apply_service(enabled: bool) -> Result<(), String> {
++        let action = if enabled { "restart" } else { "stop" };
++
++        let output = Command::new("systemctl")
++            .arg(action)
++            .arg(DNS_SERVICE)
++            .output()
+             .await
+             .map_err(|e| format!("Could not run systemctl: {}", e))?;
+ 
+         if !output.status.success() {
+             return Err(format!(
+-                "systemctl restart {} failed: {}",
+-                DNSMASQ_SERVICE,
++                "systemctl {} {} failed: {}",
++                action,
++                DNS_SERVICE,
+                 String::from_utf8_lossy(&output.stderr).trim()
+             ));
+         }
+ 
+-        tokio::time::sleep(Duration::from_millis(700)).await;
+-
+-        let active = Command::new("systemctl")
+-            .arg("is-active")
+-            .arg("--quiet")
+-            .arg(DNSMASQ_SERVICE)
+-            .status()
+-            .await
+-            .map_err(|e| format!("Could not run systemctl: {}", e))?;
++        if enabled {
++            tokio::time::sleep(Duration::from_millis(700)).await;
+ 
+-        if !active.success() {
+-            return Err(format!(
+-                "{} did not stay running after restart — check 'journalctl -u {}'",
+-                DNSMASQ_SERVICE, DNSMASQ_SERVICE
+-            ));
++            let active = Command::new("systemctl")
++                .arg("is-active")
++                .arg("--quiet")
++                .arg(DNS_SERVICE)
++                .status()
++                .await
++                .map_err(|e| format!("Could not run systemctl: {}", e))?;
++
++            if !active.success() {
++                return Err(format!(
++                    "{} did not stay running after restart — check 'journalctl -u {}'",
++                    DNS_SERVICE, DNS_SERVICE
++                ));
++            }
+         }
+ 
+         Ok(())
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' iqsoft-firewall/src/dns/filter.rs iqsoft-firewall/src/dns/filter.rs
+--- iqsoft-firewall/src/dns/filter.rs	2026-11-29 15:57:33.000000000 +0000
++++ iqsoft-firewall/src/dns/filter.rs	2026-12-11 07:04:45.937558169 +0000
+@@ -9,6 +9,13 @@
+     "mask-h2.icloud.com",
+ ];
+ 
++/// Only plain host-name characters may reach the Unbound config file.
++fn is_plain_name(domain: &str) -> bool {
++    domain
++        .chars()
++        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_')
++}
++
+ #[derive(Debug, Clone)]
+ pub struct DnsFilterData {
+     pub settings: DnsFilterSettings,
+@@ -70,7 +77,7 @@
+         let mut blocked: BTreeSet<String> = BTreeSet::new();
+ 
+         for rule in &self.rules {
+-            let Some(domain) = normalize_domain(&rule.domain) else {
++            let Some(domain) = normalize_domain(&rule.domain).filter(|d| is_plain_name(d)) else {
+                 continue;
+             };
+             match rule.action.as_str() {
+@@ -85,7 +92,7 @@
+         }
+ 
+         for domain in &self.domains {
+-            if let Some(domain) = normalize_domain(domain) {
++            if let Some(domain) = normalize_domain(domain).filter(|d| is_plain_name(d)) {
+                 blocked.insert(domain);
+             }
+         }
+@@ -95,10 +102,12 @@
+                 continue;
+             }
+             if sinkhole {
+-                out.push_str(&format!("address=/{}/0.0.0.0\n", domain));
+-                out.push_str(&format!("address=/{}/::\n", domain));
++                // "redirect" answers the domain and everything under it from the data below.
++                out.push_str(&format!("    local-zone: \"{}.\" redirect\n", domain));
++                out.push_str(&format!("    local-data: \"{}. A 0.0.0.0\"\n", domain));
++                out.push_str(&format!("    local-data: \"{}. AAAA ::\"\n", domain));
+             } else {
+-                out.push_str(&format!("address=/{}/\n", domain));
++                out.push_str(&format!("    local-zone: \"{}.\" always_nxdomain\n", domain));
+             }
+         }
+ 
+@@ -107,12 +116,14 @@
+                 if allowed.contains(domain) || blocked.contains(domain) {
+                     continue;
+                 }
+-                out.push_str(&format!("address=/{}/\n", domain));
++                out.push_str(&format!("    local-zone: \"{}.\" always_nxdomain\n", domain));
+             }
+         }
+ 
++        // The most specific zone wins, so an allowed name overrides a blocked parent
++        // and is then resolved normally (a transparent zone with no data of its own).
+         for domain in &allowed {
+-            out.push_str(&format!("server=/{}/#\n", domain));
++            out.push_str(&format!("    local-zone: \"{}.\" transparent\n", domain));
+         }
+ 
+         out
+@@ -152,19 +163,20 @@
+     }
+ 
+     #[test]
+-    fn nxdomain_blocks_use_an_empty_address() {
++    fn nxdomain_blocks_use_always_nxdomain() {
+         let d = data("nxdomain", &["ads.example.com"], &[("*.tiktok.com", "block")]);
+         let out = d.render();
+-        assert!(out.contains("address=/ads.example.com/\n"));
+-        assert!(out.contains("address=/tiktok.com/\n"));
++        assert!(out.contains("local-zone: \"ads.example.com.\" always_nxdomain\n"));
++        assert!(out.contains("local-zone: \"tiktok.com.\" always_nxdomain\n"));
+     }
+ 
+     #[test]
+     fn sinkhole_blocks_answer_zero_addresses() {
+         let d = data("sinkhole", &["ads.example.com"], &[]);
+         let out = d.render();
+-        assert!(out.contains("address=/ads.example.com/0.0.0.0\n"));
+-        assert!(out.contains("address=/ads.example.com/::\n"));
++        assert!(out.contains("local-zone: \"ads.example.com.\" redirect\n"));
++        assert!(out.contains("local-data: \"ads.example.com. A 0.0.0.0\"\n"));
++        assert!(out.contains("local-data: \"ads.example.com. AAAA ::\"\n"));
+     }
+ 
+     #[test]
+@@ -175,10 +187,10 @@
+             &[("keep.example.org", "allow"), ("sub.example.com", "allow")],
+         );
+         let out = d.render();
+-        assert!(out.contains("address=/example.com/\n"));
+-        assert!(!out.contains("address=/keep.example.org/"));
+-        assert!(out.contains("server=/keep.example.org/#\n"));
+-        assert!(out.contains("server=/sub.example.com/#\n"));
++        assert!(out.contains("local-zone: \"example.com.\" always_nxdomain\n"));
++        assert!(!out.contains("\"keep.example.org.\" always_nxdomain"));
++        assert!(out.contains("local-zone: \"keep.example.org.\" transparent\n"));
++        assert!(out.contains("local-zone: \"sub.example.com.\" transparent\n"));
+     }
+ 
+     #[test]
+@@ -186,9 +198,9 @@
+         let mut d = data("sinkhole", &[], &[]);
+         d.settings.enforce_dns = true;
+         let out = d.render();
+-        assert!(out.contains("address=/use-application-dns.net/\n"));
+-        assert!(out.contains("address=/mask.icloud.com/\n"));
+-        assert!(out.contains("address=/mask-h2.icloud.com/\n"));
++        assert!(out.contains("local-zone: \"use-application-dns.net.\" always_nxdomain\n"));
++        assert!(out.contains("local-zone: \"mask.icloud.com.\" always_nxdomain\n"));
++        assert!(out.contains("local-zone: \"mask-h2.icloud.com.\" always_nxdomain\n"));
+     }
+ 
+     #[test]
+@@ -199,15 +211,15 @@
+         let mut d = data("nxdomain", &[], &[("mask.icloud.com", "allow")]);
+         d.settings.enforce_dns = true;
+         let out = d.render();
+-        assert!(!out.contains("address=/mask.icloud.com/"));
+-        assert!(out.contains("server=/mask.icloud.com/#\n"));
++        assert!(!out.contains("\"mask.icloud.com.\" always_nxdomain"));
++        assert!(out.contains("local-zone: \"mask.icloud.com.\" transparent\n"));
+     }
+ 
+     #[test]
+     fn duplicate_and_invalid_domains_are_dropped() {
+         let d = data("nxdomain", &["a.example.com", "a.example.com", "bad domain"], &[]);
+         let out = d.render();
+-        assert_eq!(out.matches("address=/a.example.com/").count(), 1);
++        assert_eq!(out.matches("\"a.example.com.\"").count(), 1);
+         assert!(!out.contains("bad domain"));
+     }
+ }
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' iqsoft-firewall/src/dns/generator.rs iqsoft-firewall/src/dns/generator.rs
+--- iqsoft-firewall/src/dns/generator.rs	2026-11-29 15:57:33.000000000 +0000
++++ iqsoft-firewall/src/dns/generator.rs	2026-12-11 07:14:24.290436947 +0000
+@@ -1,51 +1,186 @@
++use crate::dhcp::leases::DhcpLeases;
+ use crate::dns::filter::DnsFilterData;
+ use crate::models::dhcp::DhcpSnapshot;
+ use crate::models::dns::{DnsConfig, DnsStaticRecord};
+ use crate::services::dns_service::DnsService;
++use ipnet::Ipv4Net;
++use serde_json::Value;
++use std::collections::BTreeSet;
+ use std::fs;
+ use std::net::Ipv4Addr;
++use std::process::Command;
+ 
+ pub const DHCP_SNAPSHOT_PATH: &str = "config-history/current.dhcp.json";
+ 
++/// Where the generated Unbound configuration is written.
++pub const UNBOUND_CONF_PATH: &str = "/etc/unbound/unbound.conf";
++/// Unix socket `unbound-control` talks to (cache statistics and flushing).
++pub const UNBOUND_CONTROL_SOCKET: &str = "/run/unbound.ctl";
++
++/// One IPv4 address Unbound answers on, with the network it belongs to.
++/// Unbound listens on addresses (not interface names) and refuses every
++/// client that no access-control line allows, so both are needed.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct ListenAddr {
++    pub ip: Ipv4Addr,
++    pub network: Ipv4Net,
++}
++
+ pub struct DnsGenerator;
+ 
+ impl DnsGenerator {
++    /// Turns the configured listen interfaces into the addresses Unbound binds to.
++    pub fn resolve_listen(config: &DnsConfig) -> Result<Vec<ListenAddr>, String> {
++        if !config.enabled {
++            return Ok(Vec::new());
++        }
++
++        let mut out: Vec<ListenAddr> = Vec::new();
++
++        for iface in &config.listen_interfaces {
++            let output = Command::new("ip")
++                .args(["-j", "-4", "addr", "show", "dev", iface])
++                .output()
++                .map_err(|e| format!("Could not run ip: {}", e))?;
++
++            if !output.status.success() {
++                return Err(format!(
++                    "Could not read the addresses of '{}': {}",
++                    iface,
++                    String::from_utf8_lossy(&output.stderr).trim()
++                ));
++            }
++
++            for addr in Self::parse_ip_json(iface, &output.stdout)? {
++                if !out.contains(&addr) {
++                    out.push(addr);
++                }
++            }
++        }
++
++        Ok(out)
++    }
++
++    pub fn parse_ip_json(iface: &str, raw: &[u8]) -> Result<Vec<ListenAddr>, String> {
++        let parsed: Value = serde_json::from_slice(raw)
++            .map_err(|e| format!("Could not read the output of ip: {}", e))?;
++
++        let mut found = Vec::new();
++
++        for item in parsed.as_array().cloned().unwrap_or_default() {
++            for a in item
++                .get("addr_info")
++                .and_then(|v| v.as_array())
++                .cloned()
++                .unwrap_or_default()
++            {
++                if a.get("family").and_then(|v| v.as_str()) != Some("inet") {
++                    continue;
++                }
++                if a.get("scope").and_then(|v| v.as_str()) == Some("link") {
++                    continue;
++                }
++                let ip: Ipv4Addr = match a
++                    .get("local")
++                    .and_then(|v| v.as_str())
++                    .and_then(|s| s.parse().ok())
++                {
++                    Some(ip) => ip,
++                    None => continue,
++                };
++                let prefix = a.get("prefixlen").and_then(|v| v.as_u64()).unwrap_or(32) as u8;
++                if let Ok(net) = Ipv4Net::new(ip, prefix) {
++                    found.push(ListenAddr {
++                        ip,
++                        network: net.trunc(),
++                    });
++                }
++            }
++        }
++
++        if found.is_empty() {
++            return Err(format!(
++                "Interface '{}' has no IPv4 address, so the DNS server cannot listen on it",
++                iface
++            ));
++        }
++
++        Ok(found)
++    }
++
+     pub fn render(
+         config: &DnsConfig,
+         records: &[DnsStaticRecord],
+         filter: &DnsFilterData,
++        listen: &[ListenAddr],
+     ) -> Result<String, String> {
+-        let mut out = String::new();
+-
+-        // dnsmasq refuses a single-value option such as "port" when it appears in more
+-        // than one of the files it loads, so this file is the only place that sets it.
+-        // Disabled means "port=0" (DHCP can still run); enabled means no port line,
+-        // which leaves DNS on its default port.
+         if !config.enabled {
+-            out.push_str("port=0\n");
+-            return Ok(out);
++            return Ok("# DNS server disabled\n".to_string());
+         }
+ 
+         DnsService::validate_config(config, records)?;
+ 
+-        out.push_str("no-resolv\n");
+-        out.push_str("no-hosts\n");
+-        out.push_str("bind-interfaces\n");
++        if listen.is_empty() {
++            return Err("No listen address found for the DNS server".into());
++        }
+ 
+-        for iface in &config.listen_interfaces {
+-            out.push_str(&format!("interface={}\n", iface));
++        let mut out = String::new();
++        out.push_str("# Generated by iqsoft-firewall. Do not edit by hand.\n");
++        out.push_str("server:\n");
++        out.push_str("    chroot: \"\"\n");
++        out.push_str("    pidfile: \"/run/unbound.pid\"\n");
++        out.push_str("    port: 53\n");
++        out.push_str("    do-ip4: yes\n");
++        out.push_str("    do-ip6: no\n");
++        out.push_str("    do-udp: yes\n");
++        out.push_str("    do-tcp: yes\n");
++        // Lets Unbound start before the LAN address is up at boot.
++        out.push_str("    ip-freebind: yes\n");
++        out.push_str("    hide-identity: yes\n");
++        out.push_str("    hide-version: yes\n");
++        out.push_str("    qname-minimisation: yes\n");
++        out.push_str("    harden-glue: yes\n");
++        // Needed for the cache entry counts shown on the DNS page.
++        out.push_str("    extended-statistics: yes\n");
++
++        let mut nets: BTreeSet<String> = BTreeSet::new();
++        for l in listen {
++            out.push_str(&format!("    interface: {}\n", l.ip));
++            nets.insert(l.network.to_string());
++        }
++        // Unbound answers nobody by default except localhost.
++        for net in &nets {
++            out.push_str(&format!("    access-control: {} allow\n", net));
+         }
+ 
+-        for server in &config.upstream_servers {
+-            out.push_str(&format!("server={}\n", server));
++        // ---- cache ----
++        let msg_mb = (config.cache_size_mb / 3).max(1);
++        let rrset_mb = config.cache_size_mb.saturating_sub(msg_mb).max(1);
++        out.push_str(&format!("    msg-cache-size: {}m\n", msg_mb));
++        out.push_str(&format!("    rrset-cache-size: {}m\n", rrset_mb));
++        out.push_str(&format!("    cache-min-ttl: {}\n", config.cache_min_ttl));
++        out.push_str(&format!("    cache-max-ttl: {}\n", config.cache_max_ttl));
++        out.push_str(&format!(
++            "    prefetch: {}\n",
++            if config.prefetch { "yes" } else { "no" }
++        ));
++        if config.serve_stale {
++            out.push_str("    serve-expired: yes\n");
++            out.push_str("    serve-expired-ttl: 86400\n");
++            out.push_str("    serve-expired-reply-ttl: 30\n");
++            out.push_str("    serve-expired-client-timeout: 1800\n");
++        } else {
++            out.push_str("    serve-expired: no\n");
+         }
+ 
++        // ---- local names ----
+         if let Some(domain) = &config.local_domain {
+-            out.push_str(&format!("domain={}\n", domain));
+-            out.push_str("expand-hosts\n");
+-            out.push_str(&format!("local=/{}/\n", domain));
++            // Names under the local domain are answered here only, never forwarded.
++            out.push_str(&format!("    local-zone: \"{}.\" static\n", domain));
+         }
+ 
++        let mut seen: BTreeSet<String> = BTreeSet::new();
++
+         for record in records {
+             if let Err(e) = DnsService::validate_record(record) {
+                 eprintln!(
+@@ -54,72 +189,224 @@
+                 );
+                 continue;
+             }
+-            out.push_str(&format!("address=/{}/{}\n", record.hostname, record.ip));
++            seen.insert(record.hostname.to_ascii_lowercase());
++            out.push_str(&Self::render_host(
++                &record.hostname,
++                record.ip.trim(),
++                config.local_domain.as_deref(),
++            ));
+         }
+ 
+         if config.use_dhcp_hostnames {
+-            out.push_str(&Self::render_dhcp_hostnames(records)?);
++            for (host, ip) in Self::dhcp_hosts()? {
++                if !seen.insert(host.clone()) {
++                    continue;
++                }
++                out.push_str(&Self::render_host(
++                    &host,
++                    &ip,
++                    config.local_domain.as_deref(),
++                ));
++            }
+         }
+ 
+         out.push_str(&filter.render());
+ 
++        // ---- control socket (cache stats / flush) ----
++        out.push_str("\nremote-control:\n");
++        out.push_str("    control-enable: yes\n");
++        out.push_str(&format!(
++            "    control-interface: {}\n",
++            UNBOUND_CONTROL_SOCKET
++        ));
++        out.push_str("    control-use-cert: no\n");
++
++        // ---- upstream ----
++        out.push_str("\nforward-zone:\n");
++        out.push_str("    name: \".\"\n");
++        for server in &config.upstream_servers {
++            out.push_str(&format!("    forward-addr: {}\n", server));
++        }
++
+         Ok(out)
+     }
+ 
+-    fn render_dhcp_hostnames(existing: &[DnsStaticRecord]) -> Result<String, String> {
++    /// A host answers both as `name` and as `name.<local domain>`, with a reverse record.
++    fn render_host(hostname: &str, ip: &str, domain: Option<&str>) -> String {
++        let host = hostname.to_ascii_lowercase();
+         let mut out = String::new();
+ 
+-        let content = match fs::read_to_string(DHCP_SNAPSHOT_PATH) {
+-            Ok(c) => c,
+-            Err(_) => return Ok(out),
+-        };
+-
+-        let snapshot: DhcpSnapshot = serde_json::from_str(&content)
+-            .map_err(|e| format!("Failed to parse DHCP snapshot: {}", e))?;
+-
+-        for reservation in &snapshot.reservations {
+-            let hostname = match &reservation.hostname {
+-                Some(h) if !h.trim().is_empty() => h.trim(),
+-                _ => continue,
+-            };
+-
+-            if existing
+-                .iter()
+-                .any(|r| r.hostname.eq_ignore_ascii_case(hostname))
+-            {
+-                continue;
+-            }
++        if let Some(domain) = domain {
++            out.push_str(&format!("    local-data: \"{}.{}. A {}\"\n", host, domain, ip));
++            out.push_str(&format!(
++                "    local-data-ptr: \"{} {}.{}.\"\n",
++                ip, host, domain
++            ));
++        }
++        out.push_str(&format!("    local-data: \"{}. A {}\"\n", host, ip));
++        if domain.is_none() {
++            out.push_str(&format!("    local-data-ptr: \"{} {}.\"\n", ip, host));
++        }
+ 
+-            if !Self::is_safe_hostname(hostname) {
+-                eprintln!(
+-                    "WARNING: skipping DHCP hostname '{}' — contains invalid characters",
+-                    hostname
+-                );
+-                continue;
+-            }
+-            if reservation.ip.trim().parse::<Ipv4Addr>().is_err() {
+-                eprintln!(
+-                    "WARNING: skipping DHCP hostname '{}' — invalid IP '{}'",
+-                    hostname, reservation.ip
+-                );
+-                continue;
++        out
++    }
++
++    /// Hostnames of DHCP reservations plus the leases handed out so far.
++    /// The lease part is a snapshot taken at commit time.
++    fn dhcp_hosts() -> Result<Vec<(String, String)>, String> {
++        let mut hosts: Vec<(String, String)> = Vec::new();
++
++        if let Ok(content) = fs::read_to_string(DHCP_SNAPSHOT_PATH) {
++            let snapshot: DhcpSnapshot = serde_json::from_str(&content)
++                .map_err(|e| format!("Failed to parse DHCP snapshot: {}", e))?;
++
++            for reservation in &snapshot.reservations {
++                let hostname = match &reservation.hostname {
++                    Some(h) if !h.trim().is_empty() => h.trim(),
++                    _ => continue,
++                };
++                Self::push_host(&mut hosts, hostname, reservation.ip.trim());
+             }
++        }
+ 
+-            out.push_str(&format!(
+-                "address=/{}/{}\n",
+-                hostname.to_ascii_lowercase(),
+-                reservation.ip.trim()
+-            ));
++        match DhcpLeases::read() {
++            Ok(leases) => {
++                for lease in leases {
++                    if let Some(hostname) = lease.hostname {
++                        Self::push_host(&mut hosts, hostname.trim(), lease.ip.trim());
++                    }
++                }
++            }
++            Err(e) => eprintln!("WARNING: could not read DHCP leases for DNS: {}", e),
+         }
+ 
+-        Ok(out)
++        Ok(hosts)
++    }
++
++    fn push_host(hosts: &mut Vec<(String, String)>, hostname: &str, ip: &str) {
++        if !Self::is_safe_hostname(hostname) {
++            eprintln!(
++                "WARNING: skipping DHCP hostname '{}' — contains invalid characters",
++                hostname
++            );
++            return;
++        }
++        if ip.parse::<Ipv4Addr>().is_err() {
++            eprintln!(
++                "WARNING: skipping DHCP hostname '{}' — invalid IP '{}'",
++                hostname, ip
++            );
++            return;
++        }
++        let host = hostname.to_ascii_lowercase();
++        if hosts.iter().any(|(h, _)| *h == host) {
++            return;
++        }
++        hosts.push((host, ip.to_string()));
+     }
+ 
+     fn is_safe_hostname(value: &str) -> bool {
+         !value.is_empty()
+             && value.len() <= 63
+-            && value
+-                .chars()
+-                .all(|c| c.is_ascii_alphanumeric() || c == '-')
++            && !value.starts_with('-')
++            && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn config() -> DnsConfig {
++        DnsConfig {
++            enabled: true,
++            listen_interfaces: vec!["eth1".into()],
++            upstream_servers: vec!["1.1.1.1".into(), "8.8.8.8".into()],
++            local_domain: Some("lan".into()),
++            use_dhcp_hostnames: false,
++            cache_size_mb: 32,
++            cache_min_ttl: 60,
++            cache_max_ttl: 86_400,
++            prefetch: true,
++            serve_stale: true,
++        }
++    }
++
++    fn listen() -> Vec<ListenAddr> {
++        vec![ListenAddr {
++            ip: "192.168.10.1".parse().unwrap(),
++            network: "192.168.10.0/24".parse().unwrap(),
++        }]
++    }
++
++    #[test]
++    fn disabled_renders_only_a_comment() {
++        let mut c = config();
++        c.enabled = false;
++        let out =
++            DnsGenerator::render(&c, &[], &DnsFilterData::disabled(), &[]).unwrap();
++        assert!(!out.contains("server:"));
++    }
++
++    #[test]
++    fn listens_on_addresses_and_allows_the_lan() {
++        let out = DnsGenerator::render(
++            &config(),
++            &[],
++            &DnsFilterData::disabled(),
++            &listen(),
++        )
++        .unwrap();
++        assert!(out.contains("interface: 192.168.10.1\n"));
++        assert!(out.contains("access-control: 192.168.10.0/24 allow\n"));
++        assert!(out.contains("forward-addr: 1.1.1.1\n"));
++        assert!(out.contains("forward-addr: 8.8.8.8\n"));
++        assert!(out.contains("local-zone: \"lan.\" static\n"));
++    }
++
++    #[test]
++    fn cache_settings_are_rendered() {
++        let out = DnsGenerator::render(
++            &config(),
++            &[],
++            &DnsFilterData::disabled(),
++            &listen(),
++        )
++        .unwrap();
++        assert!(out.contains("msg-cache-size: 10m\n"));
++        assert!(out.contains("rrset-cache-size: 22m\n"));
++        assert!(out.contains("cache-min-ttl: 60\n"));
++        assert!(out.contains("cache-max-ttl: 86400\n"));
++        assert!(out.contains("prefetch: yes\n"));
++        assert!(out.contains("serve-expired: yes\n"));
++    }
++
++    #[test]
++    fn static_records_answer_short_and_full_names_with_reverse() {
++        let records = vec![DnsStaticRecord {
++            id: Some(1),
++            hostname: "nas".into(),
++            ip: "192.168.10.5".into(),
++        }];
++        let out = DnsGenerator::render(
++            &config(),
++            &records,
++            &DnsFilterData::disabled(),
++            &listen(),
++        )
++        .unwrap();
++        assert!(out.contains("local-data: \"nas.lan. A 192.168.10.5\"\n"));
++        assert!(out.contains("local-data: \"nas. A 192.168.10.5\"\n"));
++        assert!(out.contains("local-data-ptr: \"192.168.10.5 nas.lan.\"\n"));
++    }
++
++    #[test]
++    fn parses_ip_json() {
++        let raw = br#"[{"ifname":"eth1","addr_info":[
++            {"family":"inet","local":"192.168.10.1","prefixlen":24,"scope":"global"},
++            {"family":"inet","local":"169.254.1.1","prefixlen":16,"scope":"link"}]}]"#;
++        let got = DnsGenerator::parse_ip_json("eth1", raw).unwrap();
++        assert_eq!(got, listen());
++        assert!(DnsGenerator::parse_ip_json("eth1", b"[]").is_err());
+     }
+ }
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' iqsoft-firewall/src/dns/mod.rs iqsoft-firewall/src/dns/mod.rs
+--- iqsoft-firewall/src/dns/mod.rs	2026-11-29 15:57:33.000000000 +0000
++++ iqsoft-firewall/src/dns/mod.rs	2026-12-11 07:05:16.120573461 +0000
+@@ -1,3 +1,4 @@
++pub mod cache;
+ pub mod commit;
+ pub mod filter;
+ pub mod generator;
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' iqsoft-firewall/src/firewall/generator.rs iqsoft-firewall/src/firewall/generator.rs
+--- iqsoft-firewall/src/firewall/generator.rs	2026-11-29 15:57:33.000000000 +0000
++++ iqsoft-firewall/src/firewall/generator.rs	2026-12-11 07:09:11.368517261 +0000
+@@ -1574,6 +1574,11 @@
+                 upstream_servers: vec!["1.1.1.1".to_string()],
+                 local_domain: None,
+                 use_dhcp_hostnames: false,
++                cache_size_mb: 32,
++                cache_min_ttl: 60,
++                cache_max_ttl: 86_400,
++                prefetch: true,
++                serve_stale: true,
+             },
+         )
+         .await
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' iqsoft-firewall/src/main.rs iqsoft-firewall/src/main.rs
+--- iqsoft-firewall/src/main.rs	2026-11-29 15:57:33.000000000 +0000
++++ iqsoft-firewall/src/main.rs	2026-12-11 07:15:04.858488420 +0000
+@@ -483,6 +483,14 @@
+             get(dns_api::generate_config),
+         )
+         .route(
++            "/api/dns/cache",
++            get(dns_api::cache_stats),
++        )
++        .route(
++            "/api/dns/cache/flush",
++            post(dns_api::flush_cache),
++        )
++        .route(
+             "/api/dns/commit",
+             post(dns_api::commit),
+         )
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' iqsoft-firewall/src/models/dns.rs iqsoft-firewall/src/models/dns.rs
+--- iqsoft-firewall/src/models/dns.rs	2026-11-29 15:57:33.000000000 +0000
++++ iqsoft-firewall/src/models/dns.rs	2026-12-11 07:03:27.588733010 +0000
+@@ -1,5 +1,18 @@
+ use serde::{Deserialize, Serialize};
+ 
++fn default_cache_size_mb() -> u32 {
++    32
++}
++fn default_cache_min_ttl() -> u32 {
++    60
++}
++fn default_cache_max_ttl() -> u32 {
++    86_400
++}
++fn default_true() -> bool {
++    true
++}
++
+ #[derive(Debug, Serialize, Deserialize, Clone)]
+ pub struct DnsConfig {
+     pub enabled: bool,
+@@ -7,6 +20,21 @@
+     pub upstream_servers: Vec<String>,
+     pub local_domain: Option<String>,
+     pub use_dhcp_hostnames: bool,
++    /// Total memory Unbound may use for its answer cache, in MB.
++    #[serde(default = "default_cache_size_mb")]
++    pub cache_size_mb: u32,
++    /// Answers are never cached for less than this many seconds.
++    #[serde(default = "default_cache_min_ttl")]
++    pub cache_min_ttl: u32,
++    /// Answers are never cached for longer than this many seconds.
++    #[serde(default = "default_cache_max_ttl")]
++    pub cache_max_ttl: u32,
++    /// Refresh popular names shortly before they expire so clients never wait.
++    #[serde(default = "default_true")]
++    pub prefetch: bool,
++    /// Keep answering from an expired entry while the upstream is slow or down.
++    #[serde(default = "default_true")]
++    pub serve_stale: bool,
+ }
+ 
+ #[derive(Debug, Serialize, Deserialize, Clone)]
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' iqsoft-firewall/src/repository/dns_repository.rs iqsoft-firewall/src/repository/dns_repository.rs
+--- iqsoft-firewall/src/repository/dns_repository.rs	2026-11-29 15:57:33.000000000 +0000
++++ iqsoft-firewall/src/repository/dns_repository.rs	2026-12-11 07:03:27.589907835 +0000
+@@ -12,7 +12,12 @@
+                 listen_interfaces,
+                 upstream_servers,
+                 local_domain,
+-                use_dhcp_hostnames
++                use_dhcp_hostnames,
++                cache_size_mb,
++                cache_min_ttl,
++                cache_max_ttl,
++                prefetch,
++                serve_stale
+             FROM dns_config
+             WHERE id = 1
+             "#,
+@@ -32,7 +37,12 @@
+                 listen_interfaces = ?,
+                 upstream_servers = ?,
+                 local_domain = ?,
+-                use_dhcp_hostnames = ?
++                use_dhcp_hostnames = ?,
++                cache_size_mb = ?,
++                cache_min_ttl = ?,
++                cache_max_ttl = ?,
++                prefetch = ?,
++                serve_stale = ?
+             WHERE id = 1
+             "#,
+         )
+@@ -41,6 +51,11 @@
+         .bind(config.upstream_servers.join(","))
+         .bind(config.local_domain)
+         .bind(config.use_dhcp_hostnames)
++        .bind(config.cache_size_mb as i64)
++        .bind(config.cache_min_ttl as i64)
++        .bind(config.cache_max_ttl as i64)
++        .bind(config.prefetch)
++        .bind(config.serve_stale)
+         .execute(pool)
+         .await?;
+ 
+@@ -141,7 +156,12 @@
+                 listen_interfaces = ?,
+                 upstream_servers = ?,
+                 local_domain = ?,
+-                use_dhcp_hostnames = ?
++                use_dhcp_hostnames = ?,
++                cache_size_mb = ?,
++                cache_min_ttl = ?,
++                cache_max_ttl = ?,
++                prefetch = ?,
++                serve_stale = ?
+             WHERE id = 1
+             "#,
+         )
+@@ -150,6 +170,11 @@
+         .bind(config.upstream_servers.join(","))
+         .bind(config.local_domain)
+         .bind(config.use_dhcp_hostnames)
++        .bind(config.cache_size_mb as i64)
++        .bind(config.cache_min_ttl as i64)
++        .bind(config.cache_max_ttl as i64)
++        .bind(config.prefetch)
++        .bind(config.serve_stale)
+         .execute(&mut *tx)
+         .await?;
+ 
+@@ -194,6 +219,11 @@
+                 .collect(),
+             local_domain: row.get("local_domain"),
+             use_dhcp_hostnames: row.get::<i64, _>("use_dhcp_hostnames") != 0,
++            cache_size_mb: row.get::<i64, _>("cache_size_mb").max(0) as u32,
++            cache_min_ttl: row.get::<i64, _>("cache_min_ttl").max(0) as u32,
++            cache_max_ttl: row.get::<i64, _>("cache_max_ttl").max(0) as u32,
++            prefetch: row.get::<i64, _>("prefetch") != 0,
++            serve_stale: row.get::<i64, _>("serve_stale") != 0,
+         }
+     }
+ }
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' iqsoft-firewall/src/services/dns_service.rs iqsoft-firewall/src/services/dns_service.rs
+--- iqsoft-firewall/src/services/dns_service.rs	2026-11-29 15:57:33.000000000 +0000
++++ iqsoft-firewall/src/services/dns_service.rs	2026-12-11 07:03:27.590178907 +0000
+@@ -161,6 +161,19 @@
+             }
+         }
+ 
++        if !(4..=1024).contains(&config.cache_size_mb) {
++            return Err("Cache size must be between 4 and 1024 MB".into());
++        }
++        if config.cache_min_ttl > 3_600 {
++            return Err("Minimum cache time must be 3600 seconds or less".into());
++        }
++        if !(60..=604_800).contains(&config.cache_max_ttl) {
++            return Err("Maximum cache time must be between 60 seconds and 7 days".into());
++        }
++        if config.cache_min_ttl > config.cache_max_ttl {
++            return Err("Minimum cache time cannot be longer than the maximum".into());
++        }
++
+         let needs_domain = config.use_dhcp_hostnames || !records.is_empty();
+         if needs_domain {
+             match &config.local_domain {
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' iqsoft-firewall/src/services/permissions.rs iqsoft-firewall/src/services/permissions.rs
+--- iqsoft-firewall/src/services/permissions.rs	2026-11-29 15:57:33.000000000 +0000
++++ iqsoft-firewall/src/services/permissions.rs	2026-12-11 07:05:16.122187800 +0000
+@@ -169,6 +169,7 @@
+     "/api/dhcp/rollback",
+     "/api/dns/commit",
+     "/api/dns/rollback",
++    "/api/dns/cache/flush",
+     "/api/routes/commit",
+     "/api/routes/rollback",
+     "/api/vpn/commit",
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' iqsoft-firewall/web/js/network.js iqsoft-firewall/web/js/network.js
+--- iqsoft-firewall/web/js/network.js	2026-11-29 15:57:33.000000000 +0000
++++ iqsoft-firewall/web/js/network.js	2026-12-11 07:14:33.586118059 +0000
+@@ -595,7 +595,7 @@
+   async function loadDnsConfig() {
+     let cfg = null;
+     try { cfg = await api('/api/dns/config'); } catch (_) { cfg = null; }
+-    const d = Object.assign({ enabled: false, listen_interfaces: [], upstream_servers: ['1.1.1.1', '8.8.8.8'], local_domain: null, use_dhcp_hostnames: true }, cfg || {});
++    const d = Object.assign({ enabled: false, listen_interfaces: [], upstream_servers: ['1.1.1.1', '8.8.8.8'], local_domain: null, use_dhcp_hostnames: true, cache_size_mb: 32, cache_min_ttl: 60, cache_max_ttl: 86400, prefetch: true, serve_stale: true }, cfg || {});
+     state.dns = d;
+ 
+     const kit = formKit();
+@@ -606,16 +606,30 @@
+       kit.fld('Listen on interfaces', listen.node, 'Tick the interfaces that should answer DNS queries.', 'span-all'),
+       kit.fld('Upstream DNS servers', kit.input('upstream_servers', { type: 'text', class: 'in mono', placeholder: '1.1.1.1, 8.8.8.8', value: list(d.upstream_servers).join(', ') }), 'Comma separated.'),
+       kit.fld('Local domain (optional)', kit.input('local_domain', { type: 'text', placeholder: 'lan.example', value: d.local_domain })),
+-      kit.toggle('use_dhcp_hostnames', 'Use DHCP hostnames', 'Resolve names of devices that got an address from the DHCP server.', d.use_dhcp_hostnames));
++      kit.toggle('use_dhcp_hostnames', 'Use DHCP hostnames', 'Resolve names of devices that got an address from the DHCP server.', d.use_dhcp_hostnames),
++      kit.fld('Cache size (MB)', kit.input('cache_size_mb', { type: 'number', min: 4, max: 1024, step: 1, value: d.cache_size_mb }), 'Memory for cached answers (4–1024 MB).'),
++      kit.fld('Minimum cache time (seconds)', kit.input('cache_min_ttl', { type: 'number', min: 0, max: 3600, step: 1, value: d.cache_min_ttl }), 'Answers are kept at least this long, even if the site asks for less.'),
++      kit.fld('Maximum cache time (seconds)', kit.input('cache_max_ttl', { type: 'number', min: 60, max: 604800, step: 1, value: d.cache_max_ttl }), '86400 = 1 day.'),
++      kit.toggle('prefetch', 'Refresh popular names early', 'Renews frequently used names just before they expire so lookups stay fast.', d.prefetch),
++      kit.toggle('serve_stale', 'Keep answering if upstream is down', 'Use an expired cached answer while the upstream servers are slow or unreachable.', d.serve_stale));
+ 
+     configForm($('dnsForm'), grid, kit, () => {
+       const up = splitList(kit.c.upstream_servers.value);
+       if (!up.length) return { error: 'Enter at least one upstream DNS server.', field: 'upstream_servers' };
+       const ifs = listen.values();
+       if (kit.c.enabled.checked && !ifs.length) return { error: 'Tick at least one interface to listen on.' };
++      const size = Number(kit.c.cache_size_mb.value);
++      if (!Number.isInteger(size) || size < 4 || size > 1024) return { error: 'Cache size must be a whole number between 4 and 1024 MB.', field: 'cache_size_mb' };
++      const minTtl = Number(kit.c.cache_min_ttl.value);
++      if (!Number.isInteger(minTtl) || minTtl < 0 || minTtl > 3600) return { error: 'Minimum cache time must be a whole number between 0 and 3600 seconds.', field: 'cache_min_ttl' };
++      const maxTtl = Number(kit.c.cache_max_ttl.value);
++      if (!Number.isInteger(maxTtl) || maxTtl < 60 || maxTtl > 604800) return { error: 'Maximum cache time must be a whole number between 60 seconds and 7 days.', field: 'cache_max_ttl' };
++      if (minTtl > maxTtl) return { error: 'Minimum cache time cannot be longer than the maximum.', field: 'cache_min_ttl' };
+       return { payload: {
+         enabled: kit.c.enabled.checked, listen_interfaces: ifs, upstream_servers: up,
+-        local_domain: kit.text('local_domain'), use_dhcp_hostnames: kit.c.use_dhcp_hostnames.checked
++        local_domain: kit.text('local_domain'), use_dhcp_hostnames: kit.c.use_dhcp_hostnames.checked,
++        cache_size_mb: size, cache_min_ttl: minTtl, cache_max_ttl: maxTtl,
++        prefetch: kit.c.prefetch.checked, serve_stale: kit.c.serve_stale.checked
+       } };
+     }, '/api/dns/config', 'DNS settings saved. Press Commit to make them live.');
+   }

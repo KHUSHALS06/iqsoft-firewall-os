@@ -161,6 +161,19 @@ impl DnsService {
             }
         }
 
+        if !(4..=1024).contains(&config.cache_size_mb) {
+            return Err("Cache size must be between 4 and 1024 MB".into());
+        }
+        if config.cache_min_ttl > 3_600 {
+            return Err("Minimum cache time must be 3600 seconds or less".into());
+        }
+        if !(60..=604_800).contains(&config.cache_max_ttl) {
+            return Err("Maximum cache time must be between 60 seconds and 7 days".into());
+        }
+        if config.cache_min_ttl > config.cache_max_ttl {
+            return Err("Minimum cache time cannot be longer than the maximum".into());
+        }
+
         let needs_domain = config.use_dhcp_hostnames || !records.is_empty();
         if needs_domain {
             match &config.local_domain {
