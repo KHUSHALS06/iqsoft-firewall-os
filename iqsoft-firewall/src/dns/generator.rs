@@ -154,22 +154,31 @@ impl DnsGenerator {
         }
 
         // ---- cache ----
-        let msg_mb = (config.cache_size_mb / 3).max(1);
-        let rrset_mb = config.cache_size_mb.saturating_sub(msg_mb).max(1);
-        out.push_str(&format!("    msg-cache-size: {}m\n", msg_mb));
-        out.push_str(&format!("    rrset-cache-size: {}m\n", rrset_mb));
-        out.push_str(&format!("    cache-min-ttl: {}\n", config.cache_min_ttl));
-        out.push_str(&format!("    cache-max-ttl: {}\n", config.cache_max_ttl));
-        out.push_str(&format!(
-            "    prefetch: {}\n",
-            if config.prefetch { "yes" } else { "no" }
-        ));
-        if config.serve_stale {
-            out.push_str("    serve-expired: yes\n");
-            out.push_str("    serve-expired-ttl: 86400\n");
-            out.push_str("    serve-expired-reply-ttl: 30\n");
-            out.push_str("    serve-expired-client-timeout: 1800\n");
+        if config.cache_enabled {
+            let msg_mb = (config.cache_size_mb / 3).max(1);
+            let rrset_mb = config.cache_size_mb.saturating_sub(msg_mb).max(1);
+            out.push_str(&format!("    msg-cache-size: {}m\n", msg_mb));
+            out.push_str(&format!("    rrset-cache-size: {}m\n", rrset_mb));
+            out.push_str(&format!("    cache-min-ttl: {}\n", config.cache_min_ttl));
+            out.push_str(&format!("    cache-max-ttl: {}\n", config.cache_max_ttl));
+            out.push_str(&format!(
+                "    prefetch: {}\n",
+                if config.prefetch { "yes" } else { "no" }
+            ));
+            if config.serve_stale {
+                out.push_str("    serve-expired: yes\n");
+                out.push_str("    serve-expired-ttl: 86400\n");
+                out.push_str("    serve-expired-reply-ttl: 30\n");
+                out.push_str("    serve-expired-client-timeout: 1800\n");
+            } else {
+                out.push_str("    serve-expired: no\n");
+            }
         } else {
+            out.push_str("    msg-cache-size: 1m\n");
+            out.push_str("    rrset-cache-size: 1m\n");
+            out.push_str("    cache-min-ttl: 0\n");
+            out.push_str("    cache-max-ttl: 0\n");
+            out.push_str("    prefetch: no\n");
             out.push_str("    serve-expired: no\n");
         }
 
@@ -324,6 +333,7 @@ mod tests {
             upstream_servers: vec!["1.1.1.1".into(), "8.8.8.8".into()],
             local_domain: Some("lan".into()),
             use_dhcp_hostnames: false,
+            cache_enabled: true,
             cache_size_mb: 32,
             cache_min_ttl: 60,
             cache_max_ttl: 86_400,
@@ -382,6 +392,60 @@ mod tests {
     }
 
     #[test]
+    fn cache_off_keeps_nothing_and_skips_the_cache_tuning() {
+        let mut c = config();
+        c.cache_enabled = false;
+        let out = DnsGenerator::render(
+            &c,
+            &[],
+            &DnsFilterData::disabled(),
+            &listen(),
+        )
+        .unwrap();
+        assert!(out.contains("msg-cache-size: 1m\n"));
+        assert!(out.contains("rrset-cache-size: 1m\n"));
+        assert!(out.contains("cache-min-ttl: 0\n"));
+        assert!(out.contains("cache-max-ttl: 0\n"));
+        assert!(out.contains("prefetch: no\n"));
+        assert!(out.contains("serve-expired: no\n"));
+        assert!(!out.contains("serve-expired: yes"));
+        assert!(!out.contains("prefetch: yes"));
+        assert!(out.contains("forward-addr: 1.1.1.1\n"));
+        assert!(out.contains("interface: 192.168.10.1\n"));
+    }
+
+    #[test]
+    fn cache_off_still_serves_local_records() {
+        let mut c = config();
+        c.cache_enabled = false;
+        let records = vec![DnsStaticRecord {
+            id: Some(1),
+            hostname: "nas".into(),
+            ip: "192.168.10.5".into(),
+        }];
+        let out = DnsGenerator::render(
+            &c,
+            &records,
+            &DnsFilterData::disabled(),
+            &listen(),
+        )
+        .unwrap();
+        assert!(out.contains("local-data: \"nas.lan. A 192.168.10.5\"\n"));
+    }
+
+    #[test]
+    fn cache_off_ignores_unused_cache_values_when_validating() {
+        let mut c = config();
+        c.cache_enabled = false;
+        c.cache_size_mb = 0;
+        c.cache_min_ttl = 99_999;
+        assert!(DnsGenerator::render(&c, &[], &DnsFilterData::disabled(), &listen()).is_ok());
+
+        c.cache_enabled = true;
+        assert!(DnsGenerator::render(&c, &[], &DnsFilterData::disabled(), &listen()).is_err());
+    }
+
+    #[test]
     fn static_records_answer_short_and_full_names_with_reverse() {
         let records = vec![DnsStaticRecord {
             id: Some(1),
@@ -410,3 +474,4 @@ mod tests {
         assert!(DnsGenerator::parse_ip_json("eth1", b"[]").is_err());
     }
 }
+

@@ -20,6 +20,8 @@ pub struct DnsConfig {
     pub upstream_servers: Vec<String>,
     pub local_domain: Option<String>,
     pub use_dhcp_hostnames: bool,
+    #[serde(default = "default_true")]
+    pub cache_enabled: bool,
     /// Total memory Unbound may use for its answer cache, in MB.
     #[serde(default = "default_cache_size_mb")]
     pub cache_size_mb: u32,

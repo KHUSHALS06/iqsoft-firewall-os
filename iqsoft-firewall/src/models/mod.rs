@@ -16,6 +16,7 @@ pub mod sni;
 pub mod appcontrol;
 pub mod threatfeed;
 pub mod av;
+pub mod cache;
 pub mod sdwan;
 pub mod ids;
 pub mod overlay;

@@ -595,7 +595,7 @@
   async function loadDnsConfig() {
     let cfg = null;
     try { cfg = await api('/api/dns/config'); } catch (_) { cfg = null; }
-    const d = Object.assign({ enabled: false, listen_interfaces: [], upstream_servers: ['1.1.1.1', '8.8.8.8'], local_domain: null, use_dhcp_hostnames: true, cache_size_mb: 32, cache_min_ttl: 60, cache_max_ttl: 86400, prefetch: true, serve_stale: true }, cfg || {});
+    const d = Object.assign({ enabled: false, listen_interfaces: [], upstream_servers: ['1.1.1.1', '8.8.8.8'], local_domain: null, use_dhcp_hostnames: true, cache_enabled: true, cache_size_mb: 32, cache_min_ttl: 60, cache_max_ttl: 86400, prefetch: true, serve_stale: true }, cfg || {});
     state.dns = d;
 
     const kit = formKit();
@@ -607,6 +607,7 @@
       kit.fld('Upstream DNS servers', kit.input('upstream_servers', { type: 'text', class: 'in mono', placeholder: '1.1.1.1, 8.8.8.8', value: list(d.upstream_servers).join(', ') }), 'Comma separated.'),
       kit.fld('Local domain (optional)', kit.input('local_domain', { type: 'text', placeholder: 'lan.example', value: d.local_domain })),
       kit.toggle('use_dhcp_hostnames', 'Use DHCP hostnames', 'Resolve names of devices that got an address from the DHCP server.', d.use_dhcp_hostnames),
+      kit.toggle('cache_enabled', 'DNS cache enabled', 'Remember answers so repeat lookups are instant. Turn off to ask the upstream servers every time.', d.cache_enabled),
       kit.fld('Cache size (MB)', kit.input('cache_size_mb', { type: 'number', min: 4, max: 1024, step: 1, value: d.cache_size_mb }), 'Memory for cached answers (4–1024 MB).'),
       kit.fld('Minimum cache time (seconds)', kit.input('cache_min_ttl', { type: 'number', min: 0, max: 3600, step: 1, value: d.cache_min_ttl }), 'Answers are kept at least this long, even if the site asks for less.'),
       kit.fld('Maximum cache time (seconds)', kit.input('cache_max_ttl', { type: 'number', min: 60, max: 604800, step: 1, value: d.cache_max_ttl }), '86400 = 1 day.'),
@@ -628,7 +629,7 @@
       return { payload: {
         enabled: kit.c.enabled.checked, listen_interfaces: ifs, upstream_servers: up,
         local_domain: kit.text('local_domain'), use_dhcp_hostnames: kit.c.use_dhcp_hostnames.checked,
-        cache_size_mb: size, cache_min_ttl: minTtl, cache_max_ttl: maxTtl,
+        cache_enabled: kit.c.cache_enabled.checked, cache_size_mb: size, cache_min_ttl: minTtl, cache_max_ttl: maxTtl,
         prefetch: kit.c.prefetch.checked, serve_stale: kit.c.serve_stale.checked
       } };
     }, '/api/dns/config', 'DNS settings saved. Press Commit to make them live.');

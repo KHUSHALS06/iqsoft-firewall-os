@@ -384,6 +384,7 @@ pub async fn initialize_database(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .await?;
 
     for (column, definition) in [
+        ("cache_enabled", "INTEGER NOT NULL DEFAULT 1"),
         ("cache_size_mb", "INTEGER NOT NULL DEFAULT 32"),
         ("cache_min_ttl", "INTEGER NOT NULL DEFAULT 60"),
         ("cache_max_ttl", "INTEGER NOT NULL DEFAULT 86400"),
@@ -542,6 +543,7 @@ pub async fn initialize_database(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     super::sni_schema::create_sni_tables(pool).await?;
     super::threatfeed_schema::create_threatfeed_tables(pool).await?;
     super::av_schema::create_av_tables(pool).await?;
+    super::cache_schema::create_cache_tables(pool).await?;
     super::ids_schema::create_ids_tables(pool).await?;
     super::sdwan_schema::create_sdwan_tables(pool).await?;
     super::access_schema::create_access_tables(pool).await?;

@@ -18,6 +18,7 @@ pub mod sni_repository;
 pub mod appcontrol_repository;
 pub mod threatfeed_repository;
 pub mod av_repository;
+pub mod cache_repository;
 pub mod sdwan_repository;
 pub mod ids_repository;
 pub mod overlay_repository;

@@ -13,6 +13,7 @@ impl DnsRepository {
                 upstream_servers,
                 local_domain,
                 use_dhcp_hostnames,
+                cache_enabled,
                 cache_size_mb,
                 cache_min_ttl,
                 cache_max_ttl,
@@ -38,6 +39,7 @@ impl DnsRepository {
                 upstream_servers = ?,
                 local_domain = ?,
                 use_dhcp_hostnames = ?,
+                cache_enabled = ?,
                 cache_size_mb = ?,
                 cache_min_ttl = ?,
                 cache_max_ttl = ?,
@@ -51,6 +53,7 @@ impl DnsRepository {
         .bind(config.upstream_servers.join(","))
         .bind(config.local_domain)
         .bind(config.use_dhcp_hostnames)
+        .bind(config.cache_enabled)
         .bind(config.cache_size_mb as i64)
         .bind(config.cache_min_ttl as i64)
         .bind(config.cache_max_ttl as i64)
@@ -157,6 +160,7 @@ impl DnsRepository {
                 upstream_servers = ?,
                 local_domain = ?,
                 use_dhcp_hostnames = ?,
+                cache_enabled = ?,
                 cache_size_mb = ?,
                 cache_min_ttl = ?,
                 cache_max_ttl = ?,
@@ -170,6 +174,7 @@ impl DnsRepository {
         .bind(config.upstream_servers.join(","))
         .bind(config.local_domain)
         .bind(config.use_dhcp_hostnames)
+        .bind(config.cache_enabled)
         .bind(config.cache_size_mb as i64)
         .bind(config.cache_min_ttl as i64)
         .bind(config.cache_max_ttl as i64)
@@ -219,11 +224,59 @@ impl DnsRepository {
                 .collect(),
             local_domain: row.get("local_domain"),
             use_dhcp_hostnames: row.get::<i64, _>("use_dhcp_hostnames") != 0,
+            cache_enabled: row.get::<i64, _>("cache_enabled") != 0,
             cache_size_mb: row.get::<i64, _>("cache_size_mb").max(0) as u32,
             cache_min_ttl: row.get::<i64, _>("cache_min_ttl").max(0) as u32,
             cache_max_ttl: row.get::<i64, _>("cache_max_ttl").max(0) as u32,
             prefetch: row.get::<i64, _>("prefetch") != 0,
             serve_stale: row.get::<i64, _>("serve_stale") != 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::init::initialize_database;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn memory_pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        initialize_database(&pool).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn the_dns_cache_is_on_by_default() {
+        let pool = memory_pool().await;
+        let config = DnsRepository::get_config(&pool).await.unwrap();
+        assert!(config.cache_enabled);
+    }
+
+    #[tokio::test]
+    async fn the_dns_cache_switch_is_saved_and_read_back() {
+        let pool = memory_pool().await;
+
+        let mut config = DnsRepository::get_config(&pool).await.unwrap();
+        config.cache_enabled = false;
+        DnsRepository::set_config(&pool, config.clone()).await.unwrap();
+        assert!(!DnsRepository::get_config(&pool).await.unwrap().cache_enabled);
+
+        config.cache_enabled = true;
+        DnsRepository::replace_all(&pool, config, Vec::new()).await.unwrap();
+        assert!(DnsRepository::get_config(&pool).await.unwrap().cache_enabled);
+    }
+
+    #[test]
+    fn an_older_saved_snapshot_without_the_switch_keeps_the_cache_on() {
+        let json = r#"{"config":{"enabled":true,"listen_interfaces":["eth1"],
+            "upstream_servers":["1.1.1.1"],"local_domain":null,"use_dhcp_hostnames":false},
+            "records":[]}"#;
+        let snapshot: crate::models::dns::DnsSnapshot = serde_json::from_str(json).unwrap();
+        assert!(snapshot.config.cache_enabled);
     }
 }

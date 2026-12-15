@@ -1,6 +1,7 @@
 pub mod access_schema;
 pub mod address_schema;
 pub mod av_schema;
+pub mod cache_schema;
 pub mod connection;
 pub mod geoip_schema;
 pub mod init;
